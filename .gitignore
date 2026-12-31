@@ -1,0 +1,7 @@
+*.bak
+*.o
+*.swp
+*.txt
+.DS_Store
+include.txt
+tinywin16
