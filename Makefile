@@ -2,7 +2,7 @@ PREFIX ?= /usr
 CC ?= clang
 CFLAGS ?= -O2
 PKG_CONFIG ?= pkg-config
-TINY386 ?= ../tiny386
+TINY386 ?= tiny386
 WARN = -Wall -Wextra
 
 SDL_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3)
@@ -27,6 +27,11 @@ tinywin16: $(OBJS)
 
 i386.o fpu.o: %.o: $(TINY386)/%.c
 	sed 's/^#define dolog.*/#define dolog(...)/' $< | $(CC) $(CFLAGS) -fno-strict-aliasing -fwrapv -w -DI386_ENABLE_FPU -I$(TINY386) -x c -c -o $@ -
+
+emulated.o: $(TINY386)/i386.c
+
+tiny386/i386.c tiny386/fpu.c &:
+	git submodule update --init tiny386
 
 switch.o: switch.S
 	$(CC) $(CFLAGS) -c -o $@ $<
