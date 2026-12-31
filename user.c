@@ -26,6 +26,7 @@ bool quitting;
 uint16_t mainwin, focus, capture;
 Caret caret;
 static SDL_Window *sdlwin;
+static int display_w, display_h;
 
 Window *window(uint16_t h) {
   return h && h < MAXWIN && wins[h].used ? &wins[h] : NULL;
@@ -138,9 +139,24 @@ void invalidate(uint16_t h, const Rect16 *r, bool erase) {
   w->erase |= erase;
 }
 
+static bool covered(uint16_t h, Rect16 r) {
+  uint16_t top = top_of(h);
+  for (int i = 1; i < MAXWIN; i++) {
+    const Window *o = &wins[i];
+    if (!o->used || !o->visible || child(o) || i == top || o->z <= wins[top].z)
+      continue;
+    Rect16 b = whole(i);
+    if (b.left <= r.left && b.top <= r.top && b.right >= r.right &&
+        b.bottom >= r.bottom)
+      return true;
+  }
+  return false;
+}
+
 static void expose(Rect16 r) {
   for (int i = 1; i < MAXWIN; i++)
-    if (wins[i].used && wins[i].visible && !empty(both(whole(i), r))) {
+    if (wins[i].used && wins[i].visible && !empty(both(whole(i), r)) &&
+        !covered(i, both(whole(i), r))) {
       Rect16 p = place(i), local = shift(r, -p.left, -p.top);
       invalidate(i, &local, true);
       wins[i].frame = true;
@@ -307,6 +323,19 @@ static uint16_t buttons(void) {
          (keys_down[0x11] ? 8 : 0);
 }
 
+static uint16_t active;
+
+static void activate(uint16_t h) {
+  uint16_t old = window(active) ? active : 0;
+  if (!window(h) || h == old)
+    return;
+  active = h;
+  if (old)
+    send(old, WM_ACTIVATE, 0, h);
+  if (window(h) && active == h)
+    send(h, WM_ACTIVATE, 1, old);
+}
+
 static void mouse(uint16_t msg, float fx, float fy) {
   float density = SDL_GetWindowPixelDensity(sdlwin);
   int x = fx * density / scale, y = fy * density / scale;
@@ -329,7 +358,7 @@ static void mouse(uint16_t msg, float fx, float fy) {
   if (msg == WM_LBUTTONDOWN && !capture && window(h) && !wins[h].disabled &&
       !wins[top_of(h)].disabled && !in_rect(place(h), x, y)) {
     if (wins[top_of(h)].z < zorder && top_of(h) != mainwin)
-      raise(top_of(h));
+      raise(top_of(h)), activate(top_of(h));
     post(h, 0xa1, 0, (uint16_t)x | (uint32_t)y << 16, 0);
     return;
   }
@@ -340,7 +369,7 @@ static void mouse(uint16_t msg, float fx, float fy) {
     if (wins[top].disabled || wins[h].disabled)
       return;
     if (wins[top].z < zorder && !child(&wins[top]) && top != mainwin)
-      raise(top);
+      raise(top), activate(top);
     if (!in_rect(place(h), x, y))
       return;
   } else if (!capture &&
@@ -374,12 +403,12 @@ static void event(const SDL_Event *e) {
     gdi_screen(screen_w, screen_h);
     break;
   case SDL_EVENT_WINDOW_FOCUS_GAINED:
-    send(mainwin, WM_ACTIVATE, 1, 0);
+    send(window(active) ? active : mainwin, WM_ACTIVATE, 1, 0);
     send(window(focus) ? focus : mainwin, WM_SETFOCUS, 0, 0);
     break;
   case SDL_EVENT_WINDOW_FOCUS_LOST:
     memset(keys_down, 0, sizeof(keys_down));
-    send(mainwin, WM_ACTIVATE, 0, 0);
+    send(window(active) ? active : mainwin, WM_ACTIVATE, 0, 0);
     send(window(focus) ? focus : mainwin, WM_KILLFOCUS, 0, 0);
     break;
   case SDL_EVENT_KEY_DOWN:
@@ -511,14 +540,46 @@ static void paint_frame(uint16_t h) {
   gdi_release(dc);
 }
 
-static bool next(Msg *m, bool take) {
+enum {
+  MAXHOOK = 16,
+  HOOK = 0x5a0000,
+  WH_KEYBOARD = 2,
+  WH_GETMESSAGE = 3,
+  WH_MOUSE = 7
+};
+
+typedef struct {
+  uint32_t proc;
+  int kind;
+} Hook;
+
+static Hook hooks[MAXHOOK];
+
+static bool inside_window(uint16_t parent, uint16_t h) {
+  while (window(h) && h != parent && wins[h].style & WS_CHILD)
+    h = wins[h].parent;
+  return h == parent;
+}
+
+static bool wanted(const Msg *m, uint16_t h, uint16_t low, uint16_t high) {
+  return (!h || !m->hwnd || m->hwnd == h || inside_window(h, m->hwnd)) &&
+         ((!low && !high) || (m->msg >= low && m->msg <= high));
+}
+
+static bool next_of(Msg *m, bool take, uint16_t h, uint16_t low,
+                    uint16_t high) {
   pump();
   for (int i = 1; i < MAXWIN; i++)
     if (wins[i].used && wins[i].frame && shown(i))
       paint_frame(i);
-  if (qlen) {
-    *m = queue[qhead];
+  for (int i = 0; i < qlen; i++) {
+    int at = (qhead + i) % QUEUE;
+    if (!wanted(&queue[at], h, low, high))
+      continue;
+    *m = queue[at];
     if (take) {
+      for (; i > 0; i--, at = (at + QUEUE - 1) % QUEUE)
+        queue[at] = queue[(at + QUEUE - 1) % QUEUE];
       qhead = (qhead + 1) % QUEUE;
       qlen--;
       if (m->msg == WM_KEYDOWN)
@@ -533,17 +594,22 @@ static bool next(Msg *m, bool take) {
   for (int i = 1; i < MAXWIN; i++)
     if (wins[i].used && !empty(wins[i].update) && shown(i)) {
       *m = (Msg){i, WM_PAINT, 0, 0, 0};
-      return true;
+      if (wanted(m, 0, low, high))
+        return true;
     }
   for (Timer *t = timers; t < timers + MAXTIMER; t++)
     if (t->interval && SDL_GetTicks() >= t->due) {
+      *m = (Msg){t->hwnd, WM_TIMER, t->id, t->proc, 0};
+      if (!wanted(m, h, low, high))
+        continue;
       if (take)
         t->due = SDL_GetTicks() + t->interval;
-      *m = (Msg){t->hwnd, WM_TIMER, t->id, t->proc, 0};
       return true;
     }
   return false;
 }
+
+static bool next(Msg *m, bool take) { return next_of(m, take, 0, 0, 0); }
 
 static uint64_t shown_at;
 
@@ -562,7 +628,8 @@ static void idle(int ms) {
   for (Timer *t = timers; t < timers + MAXTIMER; t++)
     if (t->interval)
       ms = SDL_clamp((int64_t)(t->due - SDL_GetTicks()), 0, ms);
-  SDL_WaitEventTimeout(NULL, ms);
+  SDL_WaitEventTimeout(NULL, sound_wait(ms));
+  sound_pump();
 }
 
 static void store(uint8_t *p, const Msg *m) {
@@ -602,23 +669,132 @@ void dispatch(const Msg *m) {
   send(m->hwnd, m->msg, m->wp, m->lp);
 }
 
+static uint32_t call_hook(int i, int code, uint16_t wp, uint32_t lp) {
+  uint16_t arg[] = {code, wp, lp >> 16, lp};
+  return call16(hooks[i].proc, 4, arg);
+}
+
+static int hook_before(int i, int kind) {
+  while (--i >= 0 && (!hooks[i].proc || hooks[i].kind != kind))
+    ;
+  return i;
+}
+
+static bool swallowed(const Msg *m) {
+  int key = hook_before(MAXHOOK, WH_KEYBOARD),
+      pointer = hook_before(MAXHOOK, WH_MOUSE);
+  if (key >= 0 && m->msg >= WM_KEYDOWN && m->msg <= WM_SYSKEYUP &&
+      (m->msg & 3) < 2)
+    return call_hook(key, 0, m->wp, m->lp);
+  if (pointer < 0 || m->msg < WM_MOUSEMOVE || m->msg > WM_MBUTTONDOWN + 2)
+    return false;
+  regs.sp = (regs.sp - 12) & 0xffff;
+  uint8_t *p = linear(regs.ss) + regs.sp;
+  put16(p, mousex), put16(p + 2, mousey), put16(p + 4, m->hwnd);
+  put16(p + 6, 1), put32(p + 8, 0);
+  bool stop = call_hook(pointer, 0, m->msg, regs.ss << 16 | regs.sp);
+  regs.sp = (regs.sp + 12) & 0xffff;
+  return stop;
+}
+
+static void hand_over(uint32_t to, const Msg *m, bool taken) {
+  int i = hook_before(MAXHOOK, WH_GETMESSAGE);
+  store(far(to), m);
+  if (i >= 0)
+    call_hook(i, 0, taken, to);
+}
+
 static uint32_t PeekMessage(uint8_t *a) {
   Msg m;
-  if (!next(&m, W(0) & 1) ||
-      (W(6) && m.hwnd && m.hwnd != W(6) && m.msg != WM_PAINT) ||
-      ((W(2) || W(4)) && (m.msg < W(4) || m.msg > W(2)))) {
-    idle(10);
-    return 0;
-  }
-  store(P(8), &m);
+  bool take = W(0) & 1;
+  do
+    if (!next_of(&m, take, W(6), W(4), W(2))) {
+      idle(10);
+      return 0;
+    }
+  while (take && swallowed(&m));
+  quitting &= !take || m.msg != WM_QUIT;
+  hand_over(D(8), &m, take);
   return 1;
 }
 
 static uint32_t GetMessage(uint8_t *a) {
   Msg m;
-  step(&m);
-  store(P(6), &m);
+  do
+    while (!next_of(&m, true, W(4), W(2), W(0)))
+      idle(1000);
+  while (swallowed(&m));
+  quitting &= m.msg != WM_QUIT;
+  hand_over(D(6), &m, true);
   return m.msg != WM_QUIT;
+}
+
+static uint32_t add_hook(int kind, uint32_t proc) {
+  for (int i = 0; i < MAXHOOK; i++)
+    if (!hooks[i].proc) {
+      hooks[i] = (Hook){proc, kind};
+      return HOOK | i;
+    }
+  return 0;
+}
+
+static uint32_t SetWindowsHook(uint8_t *a) { return add_hook(I(4), D(0)); }
+static uint32_t SetWindowsHookEx(uint8_t *a) { return add_hook(I(8), D(4)); }
+
+static int hook_number(uint32_t h) {
+  return (h & ~255u) == HOOK && (h & 255) < MAXHOOK && hooks[h & 255].proc
+             ? (int)(h & 255)
+             : -1;
+}
+
+static uint32_t UnhookWindowsHook(uint8_t *a) {
+  for (int i = MAXHOOK; i--;)
+    if (hooks[i].proc == D(0) && hooks[i].kind == I(4)) {
+      hooks[i].proc = 0;
+      return 1;
+    }
+  return 0;
+}
+
+static uint32_t UnhookWindowsHookEx(uint8_t *a) {
+  int i = hook_number(D(0));
+  if (i >= 0)
+    hooks[i].proc = 0;
+  return i >= 0;
+}
+
+static uint32_t next_hook(uint32_t h, int code, uint16_t wp, uint32_t lp) {
+  int i = hook_number(h);
+  if (i >= 0)
+    i = hook_before(i, hooks[i].kind);
+  return i < 0 ? 0 : call_hook(i, code, wp, lp);
+}
+
+static uint32_t CallNextHookEx(uint8_t *a) {
+  return next_hook(D(8), I(6), W(4), D(0));
+}
+
+static uint32_t DefHookProc(uint8_t *a) {
+  return P(0) ? next_hook(get32(P(0)), I(10), W(8), D(4)) : 0;
+}
+
+static uint32_t SetMessageQueue(uint8_t *a) {
+  (void)a;
+  return 1;
+}
+
+static uint32_t GetWindowTask(uint8_t *a) {
+  return window(W(0)) ? current_task() : 0;
+}
+
+static uint32_t ExcludeUpdateRgn(uint8_t *a) {
+  (void)a;
+  return 2;
+}
+
+static uint32_t GetMenuCheckMarkDimensions(uint8_t *a) {
+  (void)a;
+  return 8 << 16 | 8;
 }
 
 static uint32_t TranslateMessage(uint8_t *a) {
@@ -691,6 +867,20 @@ Class *find_class(const char *name) {
   return NULL;
 }
 
+static const char *class_text(uint32_t name) {
+  static char number[8];
+  if (name >> 16 || !name)
+    return far(name);
+  SDL_snprintf(number, sizeof(number), "#%d", name);
+  return number;
+}
+
+Class *class_at(uint32_t name) {
+  return name > 0xc000 && name <= 0xc000u + nclasses
+             ? &classes[name - 0xc001]
+             : find_class(class_text(name));
+}
+
 Class *new_class(const char *name, uint32_t proc, uint16_t style) {
   if (nclasses == MAXCLASS)
     fatal("%s has too many window classes", program);
@@ -702,7 +892,7 @@ Class *new_class(const char *name, uint32_t proc, uint16_t style) {
 
 static uint32_t RegisterClass(uint8_t *a) {
   uint8_t *c = P(0);
-  const char *name = far(get32(c + 22));
+  const char *name = class_text(get32(c + 22));
   controls_init();
   if (!name || find_class(name))
     return 0;
@@ -712,6 +902,7 @@ static uint32_t RegisterClass(uint8_t *a) {
   k->cursor = get16(c + 14);
   k->brush = get16(c + 16);
   k->menu = get32(c + 18);
+  k->instance = get16(c + 10);
   return 0xc000 + nclasses;
 }
 
@@ -725,6 +916,88 @@ uint32_t push_text(const char *s, int room) {
 }
 
 void pop_text(int room) { regs.sp = (regs.sp + ((room + 1) & ~1)) & 0xffff; }
+
+static void main_size(int cx, int cy) {
+  Rect16 in;
+  frame_size(wins[mainwin].style, false, &in);
+  cx -= in.left + in.right, cy -= in.top + in.bottom;
+  if (display_h >= 400 && cx > 16 && cy > 16) {
+    SDL_SetWindowSize(sdlwin, cx * scale, cy * scale);
+    SDL_SyncWindow(sdlwin);
+    resized();
+  }
+}
+
+static bool titled(const Window *w) {
+  return (w->style & WS_CAPTION) == WS_CAPTION && !w->dialog;
+}
+
+static void promote(uint16_t h) {
+  Window *w = window(h), *m = window(mainwin);
+  Rect16 in;
+  if (!w || h == mainwin)
+    return;
+  uint16_t old = mainwin;
+  mainwin = h;
+  if (m) {
+    frame_size(m->style, has_bar(m), &in);
+    m->r = (Rect16){0, 0, m->r.right + in.left + in.right,
+                    m->r.bottom + in.top + in.bottom - (has_bar(m) ? BAR : 0)};
+    frames(old);
+  }
+  frames(h);
+  SDL_SetWindowTitle(sdlwin, w->text);
+  int cx = w->r.right - w->r.left, cy = w->r.bottom - w->r.top;
+  main_size(cx, cy);
+  if (mainwin == h && window(h))
+    moved(h, (Rect16){0, 0, screen_w, screen_h});
+  expose((Rect16){0, 0, screen_w, screen_h});
+}
+
+static uint16_t guest;
+static int guest_w, guest_h;
+
+static void make_room(uint16_t h) {
+  Rect16 r = wins[h].r;
+  int w = SDL_min(r.right - r.left, display_w),
+      t = SDL_min(r.bottom - r.top, display_h);
+  if (guest || display_h < 400 || (w <= screen_w && t <= screen_h))
+    return;
+  guest = h, guest_w = screen_w, guest_h = screen_h;
+  SDL_SetWindowSize(sdlwin, SDL_max(w, screen_w) * scale,
+                    SDL_max(t, screen_h) * scale);
+  SDL_SyncWindow(sdlwin);
+  resized();
+  if (window(h))
+    moved(h, shift(r, SDL_min(0, screen_w - r.right),
+                   SDL_min(0, screen_h - r.bottom)));
+}
+
+static void guest_left(uint16_t h) {
+  if (h != guest || !guest)
+    return;
+  guest = 0;
+  if (sdlwin && window(mainwin)) {
+    SDL_SetWindowSize(sdlwin, guest_w * scale, guest_h * scale);
+    SDL_SyncWindow(sdlwin);
+    resized();
+  }
+}
+
+static uint16_t heir(uint16_t from) {
+  uint16_t best = 0;
+  int most = -1;
+  for (int i = 1; i < MAXWIN; i++) {
+    const Window *w = &wins[i];
+    if (!w->used || i == from || child(w) || w->class->popup || !w->visible)
+      continue;
+    int area = (w->r.right - w->r.left) * (w->r.bottom - w->r.top) / 4 +
+               (titled(w) ? 1 << 24 : 0);
+    if (area > most)
+      most = area, best = i;
+  }
+  return best;
+}
 
 void destroy(uint16_t h) {
   Window *w = window(h);
@@ -746,6 +1019,8 @@ void destroy(uint16_t h) {
       queue[(qhead + i) % QUEUE] = (Msg){0};
   if (focus == h)
     focus = 0;
+  if (active == h)
+    active = 0;
   if (capture == h)
     capture = 0;
   if (w->dc)
@@ -756,20 +1031,24 @@ void destroy(uint16_t h) {
   free(w->text);
   free(w->extra);
   *w = (Window){0};
-  if (h == mainwin) {
+  if (h == mainwin && heir(h)) {
+    promote(heir(h));
+  } else if (h == mainwin) {
     SDL_DestroyWindow(sdlwin);
     sdlwin = NULL;
     mainwin = 0;
   } else if (seen) {
     expose(r);
   }
+  guest_left(h);
 }
 
 uint16_t create(Class *c, const char *title, uint32_t style, Rect16 r,
-                uint16_t parent, uint16_t id, const uint8_t *a) {
+                uint16_t parent, uint16_t id, uint16_t instance,
+                const uint8_t *a) {
   int h, cx = r.right - r.left, cy = r.bottom - r.top;
   static int next = 1;
-  if (next > MAXWIN / 2 && !(style & WS_CHILD))
+  if (next > MAXWIN - 1 || (next > MAXWIN / 2 && !(style & WS_CHILD)))
     next = 1;
   for (h = next; h < MAXWIN && wins[h].used; h++)
     ;
@@ -792,6 +1071,7 @@ uint16_t create(Class *c, const char *title, uint32_t style, Rect16 r,
   Window *w = &wins[h];
   w->disabled = style & WS_DISABLED;
   w->text = strdup(title ? title : "");
+  w->instance = instance;
   w->nextra = SDL_max(c->extra, 32);
   w->extra = calloc(1, w->nextra);
   if (!w->text || !w->extra)
@@ -799,13 +1079,13 @@ uint16_t create(Class *c, const char *title, uint32_t style, Rect16 r,
   if (style & WS_CHILD)
     w->id = id;
   else
-    w->menu = id ? id : c->menu ? load_menu(c->menu) : 0;
+    w->menu = id ? id : c->menu ? load_menu(c->instance, c->menu) : 0;
   if (!mainwin && !(style & WS_CHILD)) {
     Rect16 in;
     frame_size(style, false, &in);
     cx = SDL_max(cx - in.left - in.right, 1),
     cy = SDL_max(cy - in.top - in.bottom, 1);
-    if (screen_h < 400)
+    if (display_h < 400)
       cx = screen_w;
     sdlwin =
         SDL_CreateWindow(title ? title : "", cx * scale, cy * scale,
@@ -826,12 +1106,11 @@ uint16_t create(Class *c, const char *title, uint32_t style, Rect16 r,
   memset(p, 0, 38);
   if (a) {
     put32(p, D(0));
-    put16(p + 4, W(4));
     put16(p + 6, W(6));
     put32(p + 22, D(22));
     put32(p + 26, D(26));
-    w->instance = W(4);
   }
+  put16(p + 4, instance);
   put16(p + 8, parent);
   put16(p + 10, cy);
   put16(p + 12, cx);
@@ -868,7 +1147,7 @@ static uint32_t CreateWindow(uint8_t *a) {
   int x = I(16), y = I(14), cx = I(12), cy = I(10);
   uint32_t style = D(18);
   controls_init();
-  Class *c = find_class(P(26));
+  Class *c = class_at(D(26));
   if (!(style & WS_CHILD)) {
     if (cx == INT16_MIN || cx <= 0)
       cx = mainwin ? screen_w * 3 / 4 : screen_w;
@@ -879,7 +1158,8 @@ static uint32_t CreateWindow(uint8_t *a) {
     if (y == INT16_MIN)
       y = x;
   }
-  return create(c, P(22), style, (Rect16){x, y, x + cx, y + cy}, W(8), W(6), a);
+  return create(c, P(22), style, (Rect16){x, y, x + cx, y + cy}, W(8), W(6),
+                W(4), a);
 }
 
 static uint32_t CreateWindowEx(uint8_t *a) { return CreateWindow(a); }
@@ -893,6 +1173,8 @@ void raise(uint16_t h) {
 }
 
 void set_focus(uint16_t h) {
+  if (window(h) && shown(h))
+    activate(top_of(h));
   uint16_t old = focus;
   if (old == h)
     return;
@@ -926,13 +1208,23 @@ void show(uint16_t h, bool on) {
       expose(r);
     if (focus == h)
       set_focus(window(w->parent) ? w->parent : 0);
+    if (h == mainwin && heir(h))
+      promote(heir(h));
+    guest_left(h);
     return;
   }
+  const Window *m = window(mainwin);
+  if (!child(w) && h != mainwin && m && !w->class->popup &&
+      (titled(w) ? !m->visible || !titled(m)
+                 : !m->visible && display_h >= 400 && !titled(m)))
+    promote(h);
+  if (!child(w) && h != mainwin && m && !w->class->popup)
+    make_room(h);
   if (!child(w)) {
     if (h != mainwin)
       w->z = ++zorder;
     if (!w->disabled && !w->class->popup) {
-      send(h, WM_ACTIVATE, 1, 0);
+      activate(h);
       if (!w->dialog)
         set_focus(h);
     }
@@ -1121,17 +1413,6 @@ uint32_t def_proc(uint16_t h, uint16_t msg, uint16_t wp, uint32_t lp) {
 
 static uint32_t DefWindowProc(uint8_t *a) {
   return def_proc(W(8), W(6), W(4), D(0));
-}
-
-static void main_size(int cx, int cy) {
-  Rect16 in;
-  frame_size(wins[mainwin].style, false, &in);
-  cx -= in.left + in.right, cy -= in.top + in.bottom;
-  if (screen_h >= 400 && cx > 16 && cy > 16) {
-    SDL_SetWindowSize(sdlwin, cx * scale, cy * scale);
-    SDL_SyncWindow(sdlwin);
-    resized();
-  }
 }
 
 static Rect16 onscreen(uint16_t h, Rect16 r) {
@@ -1329,12 +1610,13 @@ static uint32_t topmost(void) {
 
 static uint32_t GetActiveWindow(uint8_t *a) {
   (void)a;
-  return topmost();
+  return window(active) ? active : topmost();
 }
 
 static uint32_t SetActiveWindow(uint8_t *a) {
-  uint16_t old = topmost();
+  uint16_t old = window(active) ? active : topmost();
   raise(W(0));
+  activate(W(0));
   return old;
 }
 
@@ -1484,8 +1766,13 @@ static uint16_t *class_word(uint16_t h, int index) {
 }
 
 static uint32_t GetClassWord(uint8_t *a) {
+  const Window *w = window(W(2));
   uint16_t *p = class_word(W(2), I(0));
-  return p ? *p : 0;
+  return p                  ? *p
+         : w && I(0) == -18 ? w->class->extra
+         : w && I(0) == -16 ? w->class->instance
+         : w && I(0) == -32 ? 0xc001 + (w->class - classes)
+                            : 0;
 }
 
 static uint32_t SetClassWord(uint8_t *a) {
@@ -1693,12 +1980,14 @@ uint32_t system_color(int i) {
 static uint32_t GetSysColor(uint8_t *a) { return system_color(W(0)); }
 
 static uint32_t GetSystemMetrics(uint8_t *a) {
+  const Window *m = window(mainwin);
+  bool small = m && titled(m) && m->visible;
   switch (W(0)) {
   case 0:
   case 16:
-    return screen_w;
+    return small ? screen_w : display_w;
   case 1:
-    return screen_h;
+    return small ? screen_h : display_h;
   case 17:
     return screen_h - CAPTION;
   case 2:
@@ -1758,7 +2047,8 @@ static uint32_t InitApp(uint8_t *a) {
   SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &r);
   if (mode)
     scale = SDL_max(1, SDL_min(r.w / 640, r.h / 400));
-  gdi_screen(r.w / scale, r.h / scale);
+  display_w = r.w / scale, display_h = r.h / scale;
+  gdi_screen(display_w, display_h);
   return 1;
 }
 
@@ -1809,10 +2099,10 @@ static uint32_t UnionRect(uint8_t *a) {
 }
 
 static uint32_t FindWindow(uint8_t *a) {
-  Class *c = P(4) ? find_class(P(4)) : NULL;
+  Class *c = class_at(D(4));
   const char *title = P(0);
   for (int i = 1; i < MAXWIN; i++)
-    if (wins[i].used && !child(&wins[i]) && (!P(4) || wins[i].class == c) &&
+    if (wins[i].used && !child(&wins[i]) && (!D(4) || wins[i].class == c) &&
         (!title || !strcasecmp(wins[i].text, title)))
       return i;
   return 0;
@@ -1831,9 +2121,9 @@ static uint32_t EnumChildWindows(uint8_t *a) {
 static uint32_t LoadString(uint8_t *a) {
   uint32_t size;
   int id = W(6), room = I(0);
-  uint8_t *p = find_resource(6, id / 16 + 1, &size), *end = p + size;
+  uint8_t *p = find_resource(W(8), 6, id / 16 + 1, &size), *end = p + size;
   char *out = P(2);
-  if (room <= 0)
+  if (room <= 0 || !out)
     return 0;
   *out = '\0';
   for (int i = 0; p && p < end && i < id % 16; i++)
@@ -2061,6 +2351,17 @@ const Api user_api[] = {
     {"USER", 262, "GetWindow", 4, GetWindow},
     {"USER", 272, "IsZoomed", 2, IsZoomed},
     {"USER", 286, "GetDesktopWindow", 0, GetDesktopWindow},
+    {"USER", 278, "GetDesktopHwnd", 0, GetDesktopWindow},
+    {"USER", 121, "SetWindowsHook", 6, SetWindowsHook},
+    {"USER", 234, "UnhookWindowsHook", 6, UnhookWindowsHook},
+    {"USER", 235, "DefHookProc", 12, DefHookProc},
+    {"USER", 291, "SetWindowsHookEx", 10, SetWindowsHookEx},
+    {"USER", 292, "UnhookWindowsHookEx", 4, UnhookWindowsHookEx},
+    {"USER", 293, "CallNextHookEx", 12, CallNextHookEx},
+    {"USER", 266, "SetMessageQueue", 2, SetMessageQueue},
+    {"USER", 224, "GetWindowTask", 2, GetWindowTask},
+    {"USER", 238, "ExcludeUpdateRgn", 4, ExcludeUpdateRgn},
+    {"USER", 417, "GetMenuCheckMarkDimensions", 0, GetMenuCheckMarkDimensions},
     {"USER", 420, "_wsprintf", 0, wsprintf16},
     {"USER", 421, "wvsprintf", 12, wvsprintf},
     {"USER", 430, "lstrcmp", 8, lstrcmp},

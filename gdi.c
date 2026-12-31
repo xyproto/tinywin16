@@ -1026,7 +1026,7 @@ static uint16_t from_dib(const uint8_t *p, uint32_t size, const uint8_t *pixels,
 
 static uint32_t LoadBitmap(uint8_t *a) {
   uint32_t size;
-  uint8_t *p = W(4) ? find_resource(2, D(0), &size) : NULL;
+  uint8_t *p = W(4) ? find_resource(W(4), 2, D(0), &size) : NULL;
   return p ? from_dib(p, size, NULL, 0, NULL, false) : 0;
 }
 
@@ -1852,6 +1852,26 @@ static uint32_t ExtTextOut(uint8_t *a) {
   return 1;
 }
 
+static uint32_t GetTabbedTextExtent(uint8_t *a) {
+  uint8_t *s = P(8), *end = s + I(6);
+  int16_t *tabs = P(0);
+  int x = 0, count = W(4), step = count == 1 && tabs ? tabs[0] : 48;
+  if (!object(W(12), DC) || !s)
+    return 0;
+  for (int tab = 0; s < end; s++, tab++) {
+    uint8_t *stop = memchr(s, '\t', end - s);
+    x += text(W(12), false, 0, 0, s, (stop ? stop : end) - s);
+    if (!stop)
+      break;
+    s = stop;
+    int next = count > 1 && tabs && tab < count ? tabs[tab] : 0;
+    while (next <= x)
+      next += SDL_max(step, 8);
+    x = next;
+  }
+  return (uint16_t)x | text_height(W(12)) << 16;
+}
+
 static uint32_t TabbedTextOut(uint8_t *a) {
   uint8_t *s = P(10), *end = s + I(8);
   int16_t *tabs = P(2);
@@ -1900,18 +1920,18 @@ static uint16_t make_icon(int w, int h, const uint8_t *px,
   return i;
 }
 
-uint16_t gdi_icon(uint32_t name) {
+uint16_t gdi_icon(uint16_t instance, uint32_t name) {
   uint32_t size;
-  uint8_t *group = find_resource(14, name, &size), *p, px[64 * 64],
+  uint8_t *group = find_resource(instance, 14, name, &size), *p, px[64 * 64],
           mask[64 * 64];
   if (group && size >= 20) {
     int best = 0;
     for (int i = 0; i < get16(group + 4) && 6 + (i + 1) * 14u <= size; i++)
       if (group[6 + i * 14] == 32 && group[6 + i * 14 + 2] <= 16)
         best = i;
-    p = find_resource(3, get16(group + 6 + best * 14 + 12), &size);
+    p = find_resource(instance, 3, get16(group + 6 + best * 14 + 12), &size);
   } else {
-    p = find_resource(3, name, &size);
+    p = find_resource(instance, 3, name, &size);
   }
   if (!p || size < 40)
     return 0;
@@ -1957,7 +1977,7 @@ void gdi_draw_icon(uint16_t dc, int x, int y, uint16_t icon) {
 }
 
 static uint32_t LoadIcon(uint8_t *a) {
-  uint16_t i = W(4) ? gdi_icon(D(0)) : 0;
+  uint16_t i = W(4) ? gdi_icon(W(4), D(0)) : 0;
   return i ? i : 1;
 }
 
@@ -2226,6 +2246,13 @@ static uint32_t GetSystemPaletteEntries(uint8_t *a) {
 
 static uint32_t PlayMetaFile(uint8_t *a);
 static uint32_t SetMetaFileBits(uint8_t *a) { return W(0); }
+static uint32_t CopyMetaFile(uint8_t *a) {
+  uint32_t size = segment_size(W(4));
+  uint16_t h = size ? new_segment(size, false) : 0;
+  if (h)
+    memcpy(linear(h), linear(W(4)), size);
+  return h;
+}
 static uint32_t DeleteMetaFile(uint8_t *a) {
   free_segment(W(0));
   return 1;
@@ -2326,6 +2353,8 @@ const Api gdi_api[] = {
     {"GDI", 348, "Chord", 18, Chord},
     {"GDI", 351, "ExtTextOut", 22, ExtTextOut},
     {"GDI", 360, "CreatePalette", 4, CreatePalette},
+    {"GDI", 151, "CopyMetaFile", 6, CopyMetaFile},
+    {"GDI", 364, "SetPaletteEntries", 10, AnimatePalette},
     {"GDI", 363, "GetPaletteEntries", 10, GetPaletteEntries},
     {"GDI", 367, "AnimatePalette", 10, AnimatePalette},
     {"GDI", 370, "GetNearestPaletteIndex", 6, GetNearestPaletteIndex},
@@ -2346,6 +2375,7 @@ const Api gdi_api[] = {
     {"USER", 174, "LoadIcon", 6, LoadIcon},
     {"USER", 175, "LoadBitmap", 6, LoadBitmap},
     {"USER", 196, "TabbedTextOut", 20, TabbedTextOut},
+    {"USER", 197, "GetTabbedTextExtent", 14, GetTabbedTextExtent},
     {"USER", 282, "SelectPalette", 6, SelectPalette},
     {"USER", 407, "CreateIcon", 18, CreateIcon},
     {"USER", 457, "DestroyIcon", 2, DeleteObject},

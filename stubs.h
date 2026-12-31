@@ -1,10 +1,26 @@
 #pragma once
 #include <stdint.h>
 
-enum { KERNEL, GDI, USER, COMMDLG, KEYBOARD, SOUND, MMSYSTEM, SHELL, WIN87EM };
-static const char *const modules[] = {"KERNEL",   "GDI",      "USER",
-                                      "COMMDLG",  "KEYBOARD", "SOUND",
-                                      "MMSYSTEM", "SHELL",    "WIN87EM"};
+enum {
+  KERNEL,
+  GDI,
+  USER,
+  COMMDLG,
+  KEYBOARD,
+  SOUND,
+  MMSYSTEM,
+  SHELL,
+  WIN87EM,
+  CTL3D,
+  CTL3DV2,
+  VER,
+  LZEXPAND,
+  TOOLHELP
+};
+static const char *const modules[] = {
+    "KERNEL",  "GDI",      "USER",     "COMMDLG", "KEYBOARD",
+    "SOUND",   "MMSYSTEM", "SHELL",    "WIN87EM", "CTL3D",
+    "CTL3DV2", "VER",      "LZEXPAND", "TOOLHELP"};
 static const struct {
   uint8_t module, args;
   uint16_t ordinal;

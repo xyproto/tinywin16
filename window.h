@@ -77,7 +77,7 @@ enum {
 typedef struct {
   char name[64];
   uint32_t proc, menu;
-  uint16_t brush, style, icon, cursor;
+  uint16_t brush, style, icon, cursor, instance;
   int extra;
   bool popup;
 } Class;
@@ -123,9 +123,11 @@ extern Caret caret;
 
 Window *window(uint16_t h);
 Class *find_class(const char *name);
+Class *class_at(uint32_t name);
 Class *new_class(const char *name, uint32_t proc, uint16_t style);
 uint16_t create(Class *c, const char *title, uint32_t style, Rect16 r,
-                uint16_t parent, uint16_t id, const uint8_t *a);
+                uint16_t parent, uint16_t id, uint16_t instance,
+                const uint8_t *a);
 void destroy(uint16_t h);
 void show(uint16_t h, bool on);
 uint32_t send(uint16_t h, uint16_t msg, uint16_t wp, uint32_t lp);
@@ -162,7 +164,7 @@ void draw_scroll(uint16_t dc, Rect16 r, bool vertical, int pos, int min,
                  int max);
 void track_scroll(uint16_t h, Rect16 r, bool vertical, int x, int y,
                   bool control);
-uint16_t load_menu(uint32_t name);
+uint16_t load_menu(uint16_t instance, uint32_t name);
 int message_box(uint16_t owner, const char *text, const char *title, int flags);
 bool dialog_message(uint16_t h, const Msg *m);
 void box(uint16_t dc, Rect16 r, bool sunken);

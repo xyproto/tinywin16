@@ -7,7 +7,7 @@ WARN = -Wall -Wextra
 
 SDL_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3)
 SDL_LIBS := $(shell $(PKG_CONFIG) --libs sdl3)
-OBJS = main.o gdi.o user.o controls.o extra.o
+OBJS = main.o gdi.o user.o controls.o extra.o library.o sound.o
 
 ifneq (,$(shell echo | $(CC) $(CFLAGS) -dM -E - | grep __i386__))
 OBJS += native.o switch.o

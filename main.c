@@ -13,27 +13,42 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAXFILE = 32, MAXRES = 512, ROOM = 256 };
+enum { MAXFILE = 32, MAXRES = 512, MAXLIB = 64 };
 
 typedef struct {
   uint8_t *base;
   uint32_t size;
-  bool alias;
+  bool alias, code;
 } Segment;
 
 typedef struct {
-  char module[9];
+  char module[9], name[32];
   int ordinal;
   const Api *api;
   const char *missing;
   int args;
-  bool told;
+  bool told, lost;
 } Thunk;
 
 typedef struct {
   uint16_t off, size;
   bool table;
 } Block;
+
+typedef struct {
+  uint32_t start, end;
+  int count, room;
+  Block *blocks;
+} Heap;
+
+typedef struct {
+  char name[9], file[64];
+  uint8_t *exe;
+  size_t exelen;
+  uint32_t ne;
+  uint16_t instance, segsel[256];
+  int users;
+} Module;
 
 typedef struct {
   uint8_t *data;
@@ -50,18 +65,17 @@ static Segment segs[MAXSEG];
 static Thunk thunks[MAXTHUNK] = {{.module = "return"}};
 static int nthunks = 1;
 static uint16_t thunkseg, psp;
-static uint8_t *exe;
-static size_t exelen;
-static uint32_t ne;
-static uint16_t segsel[256];
+static Module app, *libs[MAXLIB], *waiting[MAXLIB];
+static int nlibs, nwaiting;
+static char folder[ROOM];
+static uint16_t owner[MAXSEG];
 static int files[MAXFILE];
 static char here[ROOM], pattern[64];
 static uint32_t transfer;
 static Resource resources[MAXRES];
 static int nresources;
-static Block heap[4096];
-static int nheap;
-static uint32_t heapstart, stackbottom, stacktop;
+static Heap *heaps[MAXSEG];
+static uint32_t stackbottom, stacktop;
 
 void fatal(const char *fmt, ...) {
   va_list ap;
@@ -88,7 +102,7 @@ static uint16_t new_alias(uint16_t sel, uint32_t off, bool code) {
   if ((sel >> 3) >= MAXSEG || !s->base || !i)
     return 0;
   cpu_alias(i, s->base + off, s->size - off, code);
-  segs[i] = (Segment){s->base + off, s->size - off, true};
+  segs[i] = (Segment){s->base + off, s->size - off, true, code};
   return SEL(i);
 }
 
@@ -99,13 +113,29 @@ uint16_t new_segment(uint32_t size, bool code) {
   uint8_t *p = cpu_map(i, size, code);
   if (!p)
     return 0;
-  segs[i] = (Segment){p, size, false};
+  segs[i] = (Segment){p, size, false, code};
   for (int k = 1; k < n; k++) {
     uint32_t off = k * 65536;
     cpu_alias(i + k, p + off, size - off, code);
-    segs[i + k] = (Segment){p + off, size - off, true};
+    segs[i + k] = (Segment){p + off, size - off, true, code};
   }
   return SEL(i);
+}
+
+static Heap *new_heap(uint16_t sel, uint32_t start, uint32_t end) {
+  Heap *h = calloc(1, sizeof(*h));
+  if (!h)
+    fatal("out of memory");
+  h->start = (SDL_max(start, 4) + 3) & ~3;
+  h->end = SDL_min(end, segment_size(sel)) & ~3;
+  return heaps[sel >> 3] = h;
+}
+
+static void drop_heap(int i) {
+  if (heaps[i])
+    free(heaps[i]->blocks);
+  free(heaps[i]);
+  heaps[i] = NULL;
 }
 
 void free_segment(uint16_t sel) {
@@ -118,6 +148,7 @@ void free_segment(uint16_t sel) {
     segs[i] = (Segment){0};
     return;
   }
+  drop_heap(i);
   cpu_unmap(i, s.base, s.size);
   for (int k = 0; k < MAXSEG; k++)
     if (segs[k].base >= s.base && segs[k].base < s.base + SDL_max(s.size, 1)) {
@@ -135,7 +166,10 @@ static uint16_t move_segment(uint16_t from, uint16_t to) {
   for (int k = 1; k < n && fits; k++)
     fits = !segs[t + k].base ||
            (segs[t + k].base >= was && segs[t + k].base < end);
+  Heap *heap = heaps[t];
+  heaps[t] = NULL;
   free_segment(to);
+  heaps[fits ? t : i] = heap;
   if (!fits)
     return from;
   for (int k = 0; k < n; k++) {
@@ -145,6 +179,19 @@ static uint16_t move_segment(uint16_t from, uint16_t to) {
     cpu_alias(i + k, NULL, 0, false);
   }
   return to;
+}
+
+static uint32_t PrestoChangoSelector(uint8_t *a) {
+  int from = W(2) >> 3, to = W(0) >> 3;
+  if (from >= MAXSEG || to >= MAXSEG || !segs[from].base || !to ||
+      (segs[to].base && !segs[to].alias && to != from))
+    return 0;
+  Segment s = segs[from];
+  s.alias |= to != from;
+  s.code = !s.code;
+  cpu_alias(to, s.base, s.size, s.code);
+  segs[to] = s;
+  return SEL(to);
 }
 
 uint32_t segment_size(uint16_t sel) {
@@ -219,10 +266,19 @@ static int add_file(const char *path, int flags) {
   return 5 + i;
 }
 
-static int file_number(uint16_t h) {
+int file_number(uint16_t h) {
   return h >= 5 && h < 5 + MAXFILE ? files[h - 5] - 1
          : h == 1 || h == 2        ? 2
                                    : -1;
+}
+
+bool replace_file(uint16_t h, int fd) {
+  int old = file_number(h);
+  if (old < 0 || h < 5)
+    return false;
+  close(old);
+  files[h - 5] = fd + 1;
+  return true;
 }
 
 static int close_file(uint16_t h) {
@@ -460,22 +516,49 @@ void interrupt21(Dos *r) {
 #undef TEXT
 }
 
-static uint16_t thunk(const char *module, int ordinal) {
-  const Api *tables[] = {kernel_api, gdi_api, user_api, control_api, extra_api};
+bool interrupt(int n, Dos *r) {
+  if (n == 0x1a && r->ax >> 8 == 0) {
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    uint32_t ms = ((t->tm_hour * 60 + t->tm_min) * 60 + t->tm_sec) * 1000u +
+                  SDL_GetTicks() % 1000,
+             ticks = (uint32_t)(ms * 18.2065 / 1000);
+    r->ax = 0, r->cx = ticks >> 16, r->dx = ticks;
+    r->carry = false;
+    return true;
+  }
+  if (n != 0x21)
+    return false;
+  interrupt21(r);
+  return true;
+}
+
+static int builtin(const char *name) {
+  for (int i = 0; i < (int)SDL_arraysize(modules); i++)
+    if (!strcasecmp(name, modules[i]))
+      return i;
+  return -1;
+}
+
+static uint16_t thunk(const char *module, int ordinal, const char *name) {
+  const Api *tables[] = {kernel_api, gdi_api,     user_api, control_api,
+                         extra_api,  library_api, sound_api};
   int i;
   for (i = 1; i < nthunks; i++)
-    if (thunks[i].ordinal == ordinal && !strcmp(thunks[i].module, module))
+    if (thunks[i].ordinal == ordinal && !strcmp(thunks[i].module, module) &&
+        (ordinal || !strcasecmp(thunks[i].name, name)))
       return i * 16;
   if (nthunks == MAXTHUNK)
     fatal("%s imports too many functions", program);
   Thunk *t = &thunks[nthunks++];
   SDL_strlcpy(t->module, module, sizeof(t->module));
+  SDL_strlcpy(t->name, name ? name : "", sizeof(t->name));
   t->ordinal = ordinal;
-  for (size_t k = 0; k < SDL_arraysize(tables); k++)
+  for (size_t k = 0; ordinal && k < SDL_arraysize(tables); k++)
     for (const Api *a = tables[k]; a->module; a++)
       if (a->ordinal == ordinal && !strcmp(a->module, module))
         t->api = a;
-  for (size_t k = 0; !t->api && k < SDL_arraysize(stubs); k++)
+  for (size_t k = 0; ordinal && !t->api && k < SDL_arraysize(stubs); k++)
     if (stubs[k].ordinal == ordinal &&
         !strcmp(modules[stubs[k].module], module))
       t->missing = stubs[k].name, t->args = stubs[k].args;
@@ -485,24 +568,29 @@ static uint16_t thunk(const char *module, int ordinal) {
 }
 
 static int ordinal_of(const char *module, const char *name) {
-  const Api *tables[] = {kernel_api, gdi_api, user_api, extra_api};
+  const Api *tables[] = {kernel_api, gdi_api,     user_api,
+                         extra_api,  library_api, sound_api};
   for (size_t k = 0; k < SDL_arraysize(tables); k++)
     for (const Api *a = tables[k]; a->module; a++)
-      if ((!module || !strcmp(a->module, module)) && !strcasecmp(a->name, name))
+      if (!strcmp(a->module, module) && !strcasecmp(a->name, name))
         return a->ordinal;
   for (size_t k = 0; k < SDL_arraysize(stubs); k++)
-    if ((!module || !strcmp(modules[stubs[k].module], module)) &&
+    if (!strcmp(modules[stubs[k].module], module) &&
         !strcasecmp(stubs[k].name, name))
       return stubs[k].ordinal;
   return 0;
 }
 
 uint32_t native_proc(int ordinal) {
-  return thunkseg << 16 | thunk("CONTROL", ordinal);
+  return thunkseg << 16 | thunk("CONTROL", ordinal, NULL);
 }
 
 static uint32_t run16(void) {
   for (;;) {
+    if (!segment_size(regs.es))
+      regs.es = 0;
+    if (!segment_size(regs.ds))
+      regs.ds = 0;
     int i = cpu_run();
     uint8_t *sp = linear(regs.ss) + regs.sp;
     if (!i)
@@ -511,6 +599,11 @@ static uint32_t run16(void) {
     const Api *api = t->api;
     regs.ip = get16(sp);
     regs.cs = get16(sp + 2);
+    if (!api && t->lost)
+      fatal("%s needs %s.DLL, which is missing", program, t->module);
+    if (!api && !t->missing && *t->name)
+      fatal("%s uses %s from %s, which is missing", program, t->name,
+            t->module);
     if (!api && !t->missing)
       fatal("%s uses %s.%d, which is missing", program, t->module, t->ordinal);
     if (!api) {
@@ -526,6 +619,7 @@ static uint32_t run16(void) {
     regs.sp = (regs.sp + 4 + api->args) & 0xffff;
     regs.ax = r & 0xffff;
     regs.dx = r >> 16;
+    sound_pump();
   }
 }
 
@@ -538,51 +632,78 @@ uint32_t call16(uint32_t proc, int words, const uint16_t *arg) {
   put16(ss + (regs.sp -= 2), 0);
   regs.cs = proc >> 16;
   regs.ip = proc & 0xffff;
-  regs.ds = regs.ax = dgroup;
+  regs.ds = regs.ax =
+      owner[(proc >> 19) % MAXSEG] ? owner[(proc >> 19) % MAXSEG] : dgroup;
   uint32_t r = run16();
   regs = saved;
   return r;
 }
 
-static uint8_t *at(uint32_t off, uint32_t len) {
-  if (off > exelen || len > exelen - off)
-    fatal("%s is damaged", program);
-  return exe + off;
+static uint8_t *at(const Module *m, uint32_t off, uint32_t len) {
+  if (off > m->exelen || len > m->exelen - off)
+    fatal("%s is damaged", m->file);
+  return m->exe + off;
 }
 
-static uint16_t hdr(int off) { return get16(at(ne + off, 2)); }
+static uint16_t hdr(const Module *m, int off) {
+  return get16(at(m, m->ne + off, 2));
+}
 
-static uint32_t entry_point(int n) {
-  uint8_t *p = at(ne + hdr(4), 2), *end = at(ne + hdr(4), hdr(6)) + hdr(6);
-  for (int i = 1; p + 2 <= end && p[0];) {
+static uint32_t entry_point(const Module *m, int n) {
+  uint8_t *p = at(m, m->ne + hdr(m, 4), hdr(m, 6)), *end = p + hdr(m, 6);
+  for (int i = 1; n > 0 && p + 2 <= end && p[0];) {
     int count = p[0], type = p[1], size = !type ? 0 : type == 0xff ? 6 : 3;
     p += 2;
-    if (n < i + count && type) {
+    if (p + count * size > end)
+      break;
+    if (n < i + count) {
       p += (n - i) * size;
-      return type == 0xff ? segsel[p[3]] << 16 | get16(p + 4)
-                          : segsel[type] << 16 | get16(p + 1);
+      return !type          ? 0
+             : type == 0xfe ? 0xffff0000 | get16(p + 1)
+             : type == 0xff ? (uint32_t)m->segsel[p[3]] << 16 | get16(p + 4)
+                            : (uint32_t)m->segsel[type] << 16 | get16(p + 1);
     }
     i += count;
     p += count * size;
   }
-  fatal("%s has no entry %d", program, n);
+  return 0;
 }
 
-static void patch_exports(void) {
-  uint8_t *p = at(ne + hdr(4), 2), *end = at(ne + hdr(4), hdr(6)) + hdr(6);
+static int named_entry(const Module *m, const char *name) {
+  uint32_t tables[][2] = {{m->ne + hdr(m, 38), hdr(m, 40) - hdr(m, 38)},
+                          {get32(at(m, m->ne + 44, 4)), hdr(m, 32)}};
+  for (int t = 0; t < 2; t++) {
+    uint32_t off = tables[t][0], end = off + tables[t][1];
+    for (int i = 0; off < end; i++) {
+      int n = *at(m, off, 1);
+      if (!n)
+        break;
+      uint8_t *p = at(m, off + 1, n + 2);
+      if (i && (int)strlen(name) == n && !strncasecmp((char *)p, name, n))
+        return get16(p + n);
+      off += n + 3;
+    }
+  }
+  return 0;
+}
+
+static void patch_exports(const Module *m) {
+  uint8_t *p = at(m, m->ne + hdr(m, 4), hdr(m, 6)), *end = p + hdr(m, 6);
   while (p + 2 <= end && p[0]) {
-    int count = p[0], type = p[1];
+    int count = p[0], type = p[1], size = type == 0xff ? 6 : 3;
     p += 2;
-    for (int i = 0; type && i < count; i++) {
-      uint8_t *f = type == 0xff ? linear(segsel[p[3]]) + get16(p + 4)
-                                : linear(segsel[type]) + get16(p + 1);
+    for (int i = 0; type && i < count && p + size <= end; i++, p += size) {
+      uint16_t sel = m->segsel[type == 0xff ? p[3] : type];
+      uint32_t off = get16(p + (type == 0xff ? 4 : 1));
+      if (type == 0xfe || off + 3 > segment_size(sel))
+        continue;
+      uint8_t *f = linear(sel) + off;
       if ((p[0] & 1) &&
           ((f[0] == 0x1e && f[1] == 0x58) || (f[0] == 0x8c && f[1] == 0xd8)) &&
           f[2] == 0x90) {
         f[0] = 0xb8;
-        put16(f + 1, dgroup);
+        put16(f + 1, m->instance);
       }
-      p += type == 0xff ? 6 : 3;
     }
   }
 }
@@ -613,40 +734,61 @@ static int fixed_value(int ordinal) {
   return -1;
 }
 
-static void relocate(uint8_t *seg, uint32_t size, uint32_t off) {
-  int count = get16(at(off, 2));
-  uint8_t *r = at(off + 2, count * 8);
+static Module *load_library(const char *name);
+
+static uint32_t import(const char *module, int ordinal, const char *name) {
+  Module *lib = NULL;
+  if (builtin(module) >= 0) {
+    if (name)
+      ordinal = ordinal_of(module, name);
+  } else if ((lib = load_library(module))) {
+    uint32_t p = entry_point(lib, name ? named_entry(lib, name) : ordinal);
+    if (p)
+      return p;
+  }
+  uint16_t off = thunk(module, ordinal, name);
+  thunks[off / 16].lost = builtin(module) < 0 && !lib;
+  return thunkseg << 16 | off;
+}
+
+static void relocate(const Module *m, uint8_t *seg, uint32_t size,
+                     uint32_t off) {
+  int count = get16(at(m, off, 2));
+  uint8_t *r = at(m, off + 2, count * 8);
   for (; count--; r += 8) {
     int source = r[0] & 15, kind = r[1] & 3;
     uint32_t target = 0, o = get16(r + 2);
     if (kind == 3)
       continue;
     if (kind == 0) {
-      target = r[4] == 0xff ? entry_point(get16(r + 6))
-                            : (uint32_t)segsel[r[4]] << 16 | get16(r + 6);
+      target = r[4] == 0xff ? entry_point(m, get16(r + 6))
+                            : (uint32_t)m->segsel[r[4]] << 16 | get16(r + 6);
+      if (!target)
+        fatal("%s has no entry %d", m->file, get16(r + 6));
     } else {
-      uint8_t *m =
-          at(ne + hdr(42) + get16(at(ne + hdr(40) + (get16(r + 4) - 1) * 2, 2)),
-             1);
-      char module[9] = "";
-      memcpy(module, m + 1, SDL_min(m[0], 8));
+      uint32_t names = m->ne + hdr(m, 42);
+      uint8_t *from = at(
+          m, names + get16(at(m, m->ne + hdr(m, 40) + get16(r + 4) * 2 - 2, 2)),
+          1);
+      char module[9] = "", text[64] = "";
+      at(m, from + 1 - m->exe, from[0]);
+      memcpy(module, from + 1, SDL_min(from[0], 8));
       SDL_strupr(module);
       int ordinal = get16(r + 6);
       if (kind == 2) {
-        uint8_t *name = at(ne + hdr(42) + ordinal, 1);
-        char text[64] = "";
+        uint8_t *name = at(m, names + ordinal, 1);
+        at(m, name + 1 - m->exe, name[0]);
         memcpy(text, name + 1, SDL_min(name[0], 63));
-        if (!(ordinal = ordinal_of(module, text)))
-          fatal("%s uses %s from %s, which is missing", program, text, module);
+        ordinal = 0;
       }
       if (!strcmp(module, "KERNEL") && fixed_value(ordinal) >= 0)
         target = fixed_value(ordinal);
       else
-        target = thunkseg << 16 | thunk(module, ordinal);
+        target = import(module, ordinal, *text ? text : NULL);
     }
     for (int n = 0; o != 0xffff && n < 32768; n++) {
       if (o + (source == 3 ? 4 : 2) > size)
-        fatal("%s is damaged", program);
+        fatal("%s is damaged", m->file);
       uint8_t *p = seg + o;
       bool add = r[1] & 4;
       o = get16(p);
@@ -662,7 +804,7 @@ static void relocate(uint8_t *seg, uint32_t size, uint32_t off) {
         put16(p, (add ? get16(p) : 0u) + target);
         break;
       default:
-        fatal("%s has an unknown kind of relocation: %d", program, source);
+        fatal("%s has an unknown kind of relocation: %d", m->file, source);
       }
       if (add)
         break;
@@ -670,50 +812,183 @@ static void relocate(uint8_t *seg, uint32_t size, uint32_t off) {
   }
 }
 
-static void load(const char *path) {
-  exe = SDL_LoadFile(path, &exelen);
-  if (!exe)
-    fatal("%s", SDL_GetError());
-  ne = get32(at(0x3c, 4));
-  if (memcmp(at(0, 2), "MZ", 2) || memcmp(at(ne, 64), "NE", 2) ||
-      (exe[ne + 0x36] != 2 && exe[ne + 0x36] != 0))
-    fatal("%s is not a 16-bit Windows program", program);
-  int count = hdr(28), shift = hdr(50) ? hdr(50) : 9;
-  uint8_t *table = at(ne + hdr(34), count * 8);
-  if (count > 255)
-    fatal("%s has too many segments", program);
-  thunkseg = new_segment(MAXTHUNK * 16, true);
-  if (!thunkseg)
-    fatal("out of memory");
-  cpu_thunks(thunkseg, linear(thunkseg));
+static bool open_module(Module *m, const char *path) {
+  *m = (Module){0};
+  m->exe = SDL_LoadFile(path, &m->exelen);
+  const char *file = strrchr(path, '/');
+  SDL_strlcpy(m->file, file ? file + 1 : path, sizeof(m->file));
+  if (!m->exe)
+    return false;
+  if (m->exelen >= 64)
+    m->ne = get32(m->exe + 0x3c);
+  if (m->exelen < 64 || memcmp(m->exe, "MZ", 2) || m->ne > m->exelen ||
+      m->exelen - m->ne < 64 || memcmp(m->exe + m->ne, "NE", 2) ||
+      (m->exe[m->ne + 0x36] != 2 && m->exe[m->ne + 0x36] != 0)) {
+    SDL_free(m->exe);
+    m->exe = NULL;
+    return SDL_SetError("%s is not a 16-bit Windows program", m->file);
+  }
+  uint8_t *name = at(m, m->ne + hdr(m, 38), 1);
+  at(m, name + 1 - m->exe, name[0]);
+  memcpy(m->name, name + 1, SDL_min(name[0], 8));
+  return true;
+}
+
+static void load(Module *m) {
+  int count = hdr(m, 28), shift = hdr(m, 50) ? hdr(m, 50) : 9;
+  uint8_t *table = at(m, m->ne + hdr(m, 34), count * 8);
+  if (count > 253)
+    fatal("%s has too many segments", m->file);
   for (int i = 1; i <= count; i++) {
     uint8_t *s = table + (i - 1) * 8;
     uint32_t size = get16(s + 6) ? get16(s + 6) : 65536;
-    segsel[i] = new_segment(i == hdr(14) ? 65536 : size, !(get16(s + 4) & 1));
-    if (!segsel[i])
+    uint16_t sel =
+        new_segment(i == hdr(m, 14) ? 65536 : size, !(get16(s + 4) & 1));
+    if (!sel)
       fatal("out of memory");
-    if (i == hdr(14)) {
-      dgroup = segsel[i];
+    m->segsel[i] = sel;
+    if (i != hdr(m, 14))
+      continue;
+    m->instance = sel;
+    if (m == &app) {
+      dgroup = sel;
       stackbottom = (size + 1) & ~1;
-      stacktop = stackbottom + SDL_max(hdr(18), 8192);
-      heapstart = (stacktop + 5) & ~3;
-      if (heapstart + hdr(16) > 65536)
+      stacktop = stackbottom + SDL_max(hdr(m, 18), 8192);
+      size = stacktop + 2;
+      if (size + hdr(m, 16) > 65536)
         fatal("%s needs too much memory in its data segment", program);
     }
+    new_heap(sel, size, 65532);
   }
+  if (!m->instance && !(m->instance = new_segment(16, false)))
+    fatal("out of memory");
+  for (int i = 1; m != &app && i <= count; i++)
+    owner[m->segsel[i] >> 3] = m->instance;
   for (int i = 1; i <= count; i++) {
     uint8_t *s = table + (i - 1) * 8;
     uint32_t off = get16(s) << shift, len = get16(s + 2) ? get16(s + 2) : 65536;
     if (!get16(s))
       continue;
-    memcpy(linear(segsel[i]), at(off, len),
-           SDL_min(len, segment_size(segsel[i])));
+    memcpy(linear(m->segsel[i]), at(m, off, len),
+           SDL_min(len, segment_size(m->segsel[i])));
     if (get16(s + 4) & 0x100)
-      relocate(linear(segsel[i]), segment_size(segsel[i]), off + len);
+      relocate(m, linear(m->segsel[i]), segment_size(m->segsel[i]), off + len);
   }
-  if (!dgroup)
-    fatal("%s has no data segment", program);
-  patch_exports();
+  patch_exports(m);
+}
+
+static bool find_library(const char *name, char *path) {
+  const char *base = name;
+  char want[ROOM];
+  for (const char *p = name; *p; p++)
+    if (*p == '\\' || *p == '/' || *p == ':')
+      base = p + 1;
+  if (!*base)
+    return false;
+  for (int i = strchr(base, '.') ? 0 : 1; i < 2; i++) {
+    struct stat st;
+    SDL_snprintf(want, sizeof(want), "%s%s", name, i ? ".DLL" : "");
+    if (dos_path(want, path) && !stat(path, &st) && S_ISREG(st.st_mode))
+      return true;
+    SDL_strlcpy(want, base, sizeof(want));
+    if (i)
+      SDL_strlcat(want, ".DLL", sizeof(want));
+    DIR *d = opendir(folder);
+    for (struct dirent *e; d && (e = readdir(d));)
+      if (!strcasecmp(e->d_name, want)) {
+        SDL_snprintf(path, ROOM, "%s/%s", folder, e->d_name);
+        closedir(d);
+        return true;
+      }
+    if (d)
+      closedir(d);
+  }
+  return false;
+}
+
+static Module *loaded(const char *name) {
+  char base[64];
+  const char *start = name;
+  for (const char *p = name; *p; p++)
+    if (*p == '\\' || *p == '/' || *p == ':')
+      start = p + 1;
+  SDL_strlcpy(base, start, sizeof(base));
+  size_t stem = strcspn(base, ".");
+  for (int i = 0; i < nlibs; i++) {
+    const Module *m = libs[i];
+    if (!strcasecmp(m->file, base) ||
+        (!base[stem] ? !strcasecmp(m->name, base) ||
+                           (!strncasecmp(m->file, base, stem) &&
+                            !strcasecmp(m->file + stem, ".DLL"))
+                     : false))
+      return libs[i];
+  }
+  return NULL;
+}
+
+static Module *load_library(const char *name) {
+  char path[ROOM];
+  Module *m = loaded(name);
+  if (m) {
+    m->users++;
+    return m;
+  }
+  if (nlibs == MAXLIB || !find_library(name, path) ||
+      !(m = calloc(1, sizeof(*m))))
+    return NULL;
+  if (!open_module(m, path)) {
+    fprintf(stderr, "tinywin16: %s\n", SDL_GetError());
+    free(m);
+    return NULL;
+  }
+  m->users = 1;
+  libs[nlibs++] = m;
+  load(m);
+  waiting[nwaiting++] = m;
+  return m;
+}
+
+static bool start_libraries(void) {
+  bool ok = true;
+  Module *next[MAXLIB];
+  int n = nwaiting;
+  memcpy(next, waiting, sizeof(next));
+  nwaiting = 0;
+  for (int i = 0; i < n; i++) {
+    const Module *m = next[i];
+    if (!hdr(m, 22))
+      continue;
+    Regs saved = regs;
+    uint8_t *ss = linear(regs.ss);
+    put16(ss + (regs.sp -= 2), thunkseg);
+    put16(ss + (regs.sp -= 2), 0);
+    regs.cs = m->segsel[hdr(m, 22) & 255];
+    regs.ip = hdr(m, 20);
+    regs.ax = regs.bx = regs.dx = regs.si = regs.es = 0;
+    regs.ds = regs.di = m->instance;
+    regs.cx = hdr(m, 16);
+    if (!(run16() & 0xffff)) {
+      fprintf(stderr, "tinywin16: %s could not start %s\n", program, m->file);
+      ok = false;
+    }
+    regs = saved;
+  }
+  return ok;
+}
+
+static Module *module_of(uint16_t instance) {
+  for (int i = 0; instance && i < nlibs; i++)
+    if (libs[i]->instance == instance)
+      return libs[i];
+  return &app;
+}
+
+bool module_info(int i, ModuleInfo *info) {
+  if (i < 0 || i > nlibs)
+    return false;
+  const Module *m = i ? libs[i - 1] : &app;
+  *info = (ModuleInfo){m->name, m->file, m->instance, i ? m->users : 1};
+  return true;
 }
 
 static bool harmless(const Thunk *t) {
@@ -788,7 +1063,7 @@ static bool runs_here(void) {
   for (int i = 1; i < nthunks; i++)
     if (!thunks[i].api && !harmless(&thunks[i])) {
       fprintf(stderr, "%s.%d %s\n", thunks[i].module, thunks[i].ordinal,
-              thunks[i].missing ? thunks[i].missing : "");
+              thunks[i].missing ? thunks[i].missing : thunks[i].name);
       all = false;
     }
   return all;
@@ -798,59 +1073,136 @@ static bool same_name(uint8_t *s, const char *name) {
   return s[0] == strlen(name) && !strncasecmp((char *)s + 1, name, s[0]);
 }
 
-uint8_t *find_resource(uint32_t type, uint32_t name, uint32_t *size) {
-  if (hdr(36) == hdr(38))
+static uint8_t *module_resource(const Module *m, uint32_t type, uint32_t name,
+                                uint32_t *size);
+
+static uint8_t *listed_resource(const Module *m, uint32_t type, uint32_t name,
+                                uint32_t *size) {
+  uint32_t len = 0;
+  uint8_t *p = module_resource(m, 15, 1, &len), *end = p + len;
+  const char *kind = far(type), *text = far(name);
+  while (p && end - p > 8 && get16(p) > 7 && get16(p) <= end - p) {
+    const char *k = (char *)p + 6;
+    size_t room = get16(p) - 6, n = strnlen(k, room);
+    int t = get16(p + 2) & 0x7fff, id = get16(p + 4) & 0x7fff;
+    if (n + 1 < room && (kind ? !strcasecmp(k, kind) : t == (int)type) &&
+        strnlen(k + n + 1, room - n - 1) < room - n - 1 &&
+        !strcasecmp(k + n + 1, text))
+      return module_resource(m, kind && t ? (uint32_t)t : type, id, size);
+    p += get16(p);
+  }
+  return NULL;
+}
+
+static uint8_t *module_resource(const Module *m, uint32_t type, uint32_t name,
+                                uint32_t *size) {
+  if (hdr(m, 36) == hdr(m, 38))
     return NULL;
-  uint32_t table = ne + hdr(36), p = table + 2;
-  int shift = get16(at(table, 2)), id = name >> 16 ? 0 : name;
+  uint32_t table = m->ne + hdr(m, 36), p = table + 2;
+  int shift = get16(at(m, table, 2)), id = name >> 16 ? 0 : name;
   const char *text = far(name), *kind = far(type);
   if (text && *text == '#')
     id = atoi(text + 1);
   if (kind && *kind == '#')
     type = atoi(kind + 1), kind = NULL;
-  while (get16(at(p, 2))) {
-    int t = get16(at(p, 8)), n = get16(at(p + 2, 2));
+  while (get16(at(m, p, 2))) {
+    int t = get16(at(m, p, 8)), n = get16(at(m, p + 2, 2));
     p += 8;
     for (int i = 0; i < n; i++, p += 12) {
-      uint8_t *r = at(p, 12);
+      uint8_t *r = at(m, p, 12);
       int rid = get16(r + 6);
-      if ((kind ? (t & 0x8000) || !same_name(at(table + t, 1), kind)
+      if ((kind ? (t & 0x8000) || !same_name(at(m, table + t, 1), kind)
                 : t != (int)(0x8000 | type)) ||
           (id ? rid != (0x8000 | id)
-              : (rid & 0x8000) || !same_name(at(table + rid, 1), text)))
+              : (rid & 0x8000) || !same_name(at(m, table + rid, 1), text)))
         continue;
-      *size = get16(r + 2) << shift;
-      return at(get16(r) << shift, *size);
+      uint32_t start = get16(r) << shift;
+      at(m, start, 0);
+      *size = SDL_min((uint32_t)get16(r + 2) << shift, m->exelen - start);
+      return m->exe + start;
     }
   }
-  return NULL;
+  return text && !id ? listed_resource(m, type, name, size) : NULL;
+}
+
+uint8_t *find_resource(uint16_t instance, uint32_t type, uint32_t name,
+                       uint32_t *size) {
+  return module_resource(module_of(instance), type, name, size);
+}
+
+uint8_t *file_resource(const char *name, uint32_t type, uint32_t id,
+                       uint32_t *size) {
+  char path[ROOM];
+  Module m = {0};
+  uint8_t *p = NULL, *copy = NULL;
+  if (name && find_library(name, path) && open_module(&m, path) &&
+      (p = module_resource(&m, type, id, size)) && (copy = malloc(*size + 1)))
+    memcpy(copy, p, *size);
+  SDL_free(m.exe);
+  return copy;
+}
+
+static uint16_t heap_segment(void) {
+  return regs.ds >> 3 < MAXSEG && heaps[regs.ds >> 3] ? regs.ds : dgroup;
+}
+
+static Heap *local_heap(void) { return heaps[heap_segment() >> 3]; }
+
+static bool local_insert(Heap *h, int i, Block b) {
+  if (h->count == h->room) {
+    int room = h->room ? h->room * 2 : 64;
+    Block *more = realloc(h->blocks, room * sizeof(*more));
+    if (!more)
+      return false;
+    h->blocks = more, h->room = room;
+  }
+  memmove(h->blocks + i + 1, h->blocks + i, (h->count++ - i) * sizeof(b));
+  h->blocks[i] = b;
+  return true;
+}
+
+static bool grow_heap(uint32_t need) {
+  uint16_t sel = heap_segment();
+  Heap *h = heaps[sel >> 3];
+  uint32_t old = segment_size(sel), size = SDL_min(old + need + 4096, 65536);
+  if (segs[sel >> 3].alias || size <= old || h->end + 32 < old)
+    return false;
+  uint16_t to = new_segment(size, segs[sel >> 3].code);
+  if (!to)
+    return false;
+  memcpy(linear(to), linear(sel), old);
+  if (move_segment(to, sel) != sel)
+    return false;
+  h->end = (size - 4) & ~3;
+  return true;
 }
 
 static uint32_t local_alloc(uint16_t flags, uint32_t size) {
-  uint32_t off = heapstart;
+  Heap *h = local_heap();
+  uint32_t off = h->start;
   int i;
   size = (SDL_max(size, 2) + 3) & ~3;
-  for (i = 0; i < nheap && heap[i].off - off < size; i++)
-    off = heap[i].off + heap[i].size;
-  if (off + size > 65532 || nheap == SDL_arraysize(heap))
+  for (i = 0; i < h->count && h->blocks[i].off - off < size; i++)
+    off = h->blocks[i].off + h->blocks[i].size;
+  if ((off + size > h->end && !grow_heap(off + size - h->end)) ||
+      off + size > h->end || !local_insert(h, i, (Block){off, size, false}))
     return 0;
-  memmove(heap + i + 1, heap + i, (nheap++ - i) * sizeof(*heap));
-  heap[i] = (Block){off, size, false};
   if (flags & 0x40)
-    memset(linear(dgroup) + off, 0, size);
+    memset(linear(heap_segment()) + off, 0, size);
   return off;
 }
 
 static int local_find(uint16_t off) {
-  for (int i = 0; i < nheap; i++)
-    if (heap[i].off == off)
+  Heap *h = local_heap();
+  for (int i = 0; i < h->count; i++)
+    if (h->blocks[i].off == off)
       return i;
   return -1;
 }
 
 static uint16_t *local_handle(uint16_t h) {
   return (h & 3) == 2 && local_find((h - 2) & ~255) >= 0
-             ? (uint16_t *)(linear(dgroup) + h)
+             ? (uint16_t *)(linear(heap_segment()) + h)
              : NULL;
 }
 
@@ -860,9 +1212,11 @@ static uint16_t local_pointer(uint16_t h) {
 }
 
 static void local_drop(uint16_t off) {
+  Heap *h = local_heap();
   int i = local_find(off);
   if (i >= 0)
-    memmove(heap + i, heap + i + 1, (--nheap - i) * sizeof(*heap));
+    memmove(h->blocks + i, h->blocks + i + 1,
+            (--h->count - i) * sizeof(*h->blocks));
 }
 
 static uint32_t LocalFree(uint8_t *a) {
@@ -876,29 +1230,28 @@ static uint32_t LocalFree(uint8_t *a) {
 }
 
 static uint32_t LocalAlloc(uint8_t *a) {
-  uint8_t *d = linear(dgroup);
+  Heap *b = local_heap();
   uint32_t p = local_alloc(W(2), W(0)), h = 0;
+  uint8_t *d = linear(heap_segment());
   if (!p || !(W(2) & 2))
     return p;
-  for (int i = 0; i < nheap && !h; i++)
-    if (heap[i].table)
+  for (int i = 0; i < b->count && !h; i++)
+    if (b->blocks[i].table)
       for (int k = 0; k < 256 && !h; k += 4)
-        if (!get16(d + heap[i].off + k))
-          h = heap[i].off + k + 2;
+        if (!get16(d + b->blocks[i].off + k))
+          h = b->blocks[i].off + k + 2;
   if (!h) {
-    uint32_t off = (heapstart + 255) & ~255u;
-    for (int i = 0; i < nheap && heap[i].off < off + 256; i++)
-      if (heap[i].off + heap[i].size > off)
-        off = (heap[i].off + heap[i].size + 255) & ~255u;
+    uint32_t off = (b->start + 255) & ~255u;
+    for (int i = 0; i < b->count && b->blocks[i].off < off + 256; i++)
+      if (b->blocks[i].off + b->blocks[i].size > off)
+        off = (b->blocks[i].off + b->blocks[i].size + 255) & ~255u;
     int i = 0;
-    if (off + 256 > 65532 || nheap == SDL_arraysize(heap)) {
+    while (i < b->count && b->blocks[i].off < off)
+      i++;
+    if (off + 256 > b->end || !local_insert(b, i, (Block){off, 256, true})) {
       local_drop(p);
       return 0;
     }
-    while (i < nheap && heap[i].off < off)
-      i++;
-    memmove(heap + i + 1, heap + i, (nheap++ - i) * sizeof(*heap));
-    heap[i] = (Block){off, 256, true};
     memset(d + off, 0, 256);
     h = off + 2;
   }
@@ -912,17 +1265,18 @@ static uint32_t LocalReAlloc(uint8_t *a) {
   int i = local_find(off);
   if (i < 0 || W(0) & 0x80)
     return i < 0 ? 0 : W(4);
-  uint16_t old = heap[i].size;
+  uint16_t old = local_heap()->blocks[i].size;
   if (size <= old)
     return W(4);
   uint32_t to = local_alloc(W(0), size);
   if (!to)
     return 0;
-  memcpy(linear(dgroup) + to, linear(dgroup) + off, old);
+  uint8_t *d = linear(heap_segment());
+  memcpy(d + to, d + off, old);
   local_drop(off);
   if (!slot)
     return to;
-  *slot = to;
+  put16(d + W(4), to);
   return W(4);
 }
 
@@ -953,7 +1307,7 @@ static uint32_t GlobalLock(uint8_t *a) {
 }
 
 static uint32_t GetModuleFileName(uint8_t *a) {
-  return snprintf(P(2), W(0), "C:\\%s", program);
+  return SDL_snprintf(P(2), W(0), "C:\\%s", module_of(W(6))->file);
 }
 
 static uint32_t _lopen(uint8_t *a) {
@@ -972,7 +1326,7 @@ static uint32_t _lcreat(uint8_t *a) {
              : 0xffff;
 }
 
-static uint32_t _lclose(uint8_t *a) { return close_file(W(0)) ? 0xffff : 0; }
+uint32_t _lclose(uint8_t *a) { return close_file(W(0)) ? 0xffff : 0; }
 
 static uint32_t transfer_file(int fd, uint32_t to, uint32_t size, bool out) {
   int32_t room =
@@ -982,7 +1336,7 @@ static uint32_t transfer_file(int fd, uint32_t to, uint32_t size, bool out) {
                             : read(fd, far(to), room);
 }
 
-static uint32_t _lread(uint8_t *a) {
+uint32_t _lread(uint8_t *a) {
   return transfer_file(file_number(W(6)), D(2), W(0), false) & 0xffff;
 }
 static uint32_t _lwrite(uint8_t *a) {
@@ -994,13 +1348,13 @@ static uint32_t _hread(uint8_t *a) {
 static uint32_t _hwrite(uint8_t *a) {
   return transfer_file(file_number(W(8)), D(4), D(0), true);
 }
-static uint32_t _llseek(uint8_t *a) {
+uint32_t _llseek(uint8_t *a) {
   return file_number(W(6)) < 0
              ? -1
              : lseek(file_number(W(6)), (int32_t)D(2), W(0) & 3);
 }
 
-static uint32_t OpenFile(uint8_t *a) {
+uint32_t OpenFile(uint8_t *a) {
   uint8_t *of = P(2);
   const char *name = W(0) & 0x8000 ? (char *)of + 8 : P(6);
   char path[ROOM];
@@ -1055,7 +1409,7 @@ static uint32_t DeleteFile(uint8_t *a) {
 
 static uint32_t FindResource(uint8_t *a) {
   uint32_t size;
-  uint8_t *p = find_resource(D(0), D(4), &size);
+  uint8_t *p = find_resource(W(8), D(0), D(4), &size);
   if (!p)
     return 0;
   for (int i = 0; i < nresources; i++)
@@ -1128,15 +1482,17 @@ static uint32_t LocalUnlock(uint8_t *a) {
 }
 static uint32_t LocalSize(uint8_t *a) {
   int i = local_find(local_pointer(W(0)));
-  return i < 0 ? 0u : heap[i].size;
+  return i < 0 ? 0u : local_heap()->blocks[i].size;
 }
 
 static uint32_t LocalHandle(uint8_t *a) {
-  uint8_t *d = linear(dgroup);
-  for (int i = 0; i < nheap; i++)
-    for (int k = 0; heap[i].table && k < 256; k += 4)
-      if (get16(d + heap[i].off + k) && get16(d + heap[i].off + k + 2) == W(0))
-        return heap[i].off + k + 2;
+  Heap *h = local_heap();
+  uint8_t *d = linear(heap_segment());
+  for (int i = 0; i < h->count; i++)
+    for (int k = 0, off = h->blocks[i].off; h->blocks[i].table && k < 256;
+         k += 4)
+      if (get16(d + off + k) && get16(d + off + k + 2) == W(0))
+        return off + k + 2;
   return W(0);
 }
 
@@ -1146,12 +1502,18 @@ static uint32_t LocalFlags(uint8_t *a) {
 }
 static uint32_t LocalCompact(uint8_t *a) {
   (void)a;
-  return 65532u - (nheap ? (uint32_t)heap[nheap - 1].off + heap[nheap - 1].size
-                         : heapstart);
+  Heap *h = local_heap();
+  const Block *last = h->count ? &h->blocks[h->count - 1] : NULL;
+  return h->end - (last ? (uint32_t)last->off + last->size : h->start);
 }
 static uint32_t LocalInit(uint8_t *a) {
-  (void)a;
-  return 1;
+  uint16_t sel = W(4) ? W(4) : regs.ds;
+  uint32_t size = segment_size(sel), start = W(2), end = W(0);
+  if (size < 32 || heaps[sel >> 3])
+    return size >= 32;
+  if (!start)
+    start = size > end + 1u ? size - end - 1 : 0, end = size - 1;
+  return end > start && new_heap(sel, start, end + 1);
 }
 static uint32_t GlobalSize(uint8_t *a) { return segment_size(W(0)); }
 static uint32_t GlobalHandle(uint8_t *a) {
@@ -1177,6 +1539,7 @@ static uint32_t GetWinFlags(uint8_t *a) {
   (void)a;
   return 0x0419;
 }
+static uint32_t GetCodeHandle(uint8_t *a) { return W(2) | W(2) << 16; }
 static uint32_t AllocCStoDSAlias(uint8_t *a) {
   return new_alias(W(0), 0, false);
 }
@@ -1205,6 +1568,7 @@ static uint32_t GetCurrentTask(uint8_t *a) {
   (void)a;
   return psp;
 }
+uint16_t current_task(void) { return psp; }
 static uint32_t GetCurrentPDB(uint8_t *a) {
   (void)a;
   return psp;
@@ -1214,8 +1578,8 @@ static uint32_t GetNumTasks(uint8_t *a) {
   return 1;
 }
 static uint32_t GetModuleUsage(uint8_t *a) {
-  (void)a;
-  return 1;
+  const Module *m = module_of(W(0));
+  return m == &app ? 1 : m->users;
 }
 static uint32_t GetExpWinVer(uint8_t *a) {
   (void)a;
@@ -1266,38 +1630,54 @@ static int module_number(const char *name) {
       start = p + 1;
   SDL_strlcpy(base, start ? start : "", sizeof(base));
   base[strcspn(base, ".")] = '\0';
-  for (int i = 0; i < (int)SDL_arraysize(modules); i++)
-    if (!strcasecmp(base, modules[i]))
-      return i;
-  return -1;
+  return builtin(base);
 }
 
 static uint32_t GetModuleHandle(uint8_t *a) {
   const char *name = P(0);
   if (!name)
-    return D(0) ? dgroup : 0;
+    return module_of(D(0))->instance;
   int i = module_number(name);
-  return i >= 0 ? 0xf000 + i : strcasecmp(name, program) ? 0 : dgroup;
+  const Module *m = i >= 0 ? NULL
+                    : !strcasecmp(name, program) || !strcasecmp(name, app.name)
+                        ? &app
+                        : loaded(name);
+  return i >= 0 ? 0xf000 + i : m ? m->instance : 0;
 }
 
 static uint32_t LoadLibrary(uint8_t *a) {
-  int i = module_number(P(0));
-  return i >= 0 ? 0xf000 + i : 2;
+  const char *name = P(0);
+  int i = module_number(name);
+  if (i >= 0)
+    return 0xf000 + i;
+  Module *m = name && *name ? load_library(name) : NULL;
+  if (!m)
+    fprintf(stderr, "tinywin16: %s could not load %s\n", program,
+            name ? name : "a library");
+  return m && start_libraries() ? m->instance : 2;
 }
+
 static uint32_t FreeLibrary(uint8_t *a) {
-  (void)a;
+  Module *m = module_of(W(0));
+  if (m != &app && m->users > 1)
+    m->users--;
   return 1;
 }
 
 static uint32_t GetProcAddress(uint8_t *a) {
-  int m = W(4) - 0xf000, ordinal;
+  int i = W(4) - 0xf000, ordinal;
   const char *name = P(0);
-  if (m < 0 || m >= (int)SDL_arraysize(modules))
-    return 0;
-  ordinal = !name          ? W(0)
-            : *name == '#' ? atoi(name + 1)
-                           : ordinal_of(modules[m], name);
-  return ordinal ? thunkseg << 16 | thunk(modules[m], ordinal) : 0;
+  if (name && *name == '#')
+    ordinal = atoi(name + 1), name = NULL;
+  else
+    ordinal = W(0);
+  if (i >= 0 && i < (int)SDL_arraysize(modules)) {
+    if (name)
+      ordinal = ordinal_of(modules[i], name);
+    return ordinal ? thunkseg << 16 | thunk(modules[i], ordinal, NULL) : 0;
+  }
+  const Module *m = module_of(W(4));
+  return entry_point(m, name ? named_entry(m, name) : ordinal);
 }
 
 static uint32_t WinExec(uint8_t *a) {
@@ -1372,7 +1752,7 @@ static uint32_t GetAtomName(uint8_t *a) {
 }
 
 static uint32_t LockSegment(uint8_t *a) {
-  return W(0) == 0xffff ? dgroup : W(0);
+  return W(0) == 0xffff ? regs.ds : W(0);
 }
 static uint32_t WaitEvent(uint8_t *a) {
   (void)a;
@@ -1620,6 +2000,8 @@ const Api kernel_api[] = {
     {"KERNEL", 171, "AllocDStoCSAlias", 2, AllocDStoCSAlias},
     {"KERNEL", 175, "AllocSelector", 2, AllocSelector},
     {"KERNEL", 176, "FreeSelector", 2, FreeSelector},
+    {"KERNEL", 177, "PrestoChangoSelector", 4, PrestoChangoSelector},
+    {"KERNEL", 93, "GetCodeHandle", 4, GetCodeHandle},
     {"KERNEL", 188, "GetSelectorLimit", 2, GetSelectorLimit},
     {"KERNEL", 199, "SetHandleCount", 2, SetHandleCount},
     {"KERNEL", 207, "IsDBCSLeadByte", 2, IsDBCSLeadByte},
@@ -1645,7 +2027,21 @@ int main(int argc, char **argv) {
   argv += check;
   argc -= check;
   program = strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1];
-  load(argv[1]);
+  SDL_strlcpy(folder, argv[1], sizeof(folder));
+  char *slash = strrchr(folder, '/');
+  if (slash)
+    slash[slash == folder] = '\0';
+  else
+    strcpy(folder, ".");
+  thunkseg = new_segment(MAXTHUNK * 16, true);
+  if (!thunkseg)
+    fatal("out of memory");
+  cpu_thunks(thunkseg, linear(thunkseg));
+  if (!open_module(&app, argv[1]))
+    fatal("%s", SDL_GetError());
+  load(&app);
+  if (!dgroup)
+    fatal("%s has no data segment", program);
   if (check)
     return !runs_here();
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
@@ -1668,13 +2064,15 @@ int main(int argc, char **argv) {
       SDL_strlcat(cmd, " ", 126);
   }
   cmd[-1] = strlen(cmd);
-  regs.cs = segsel[hdr(22)];
-  regs.ip = hdr(20);
   regs.ss = regs.ds = dgroup;
-  regs.es = psp;
   regs.sp = stacktop;
+  if (!start_libraries())
+    return 1;
+  regs.cs = app.segsel[hdr(&app, 22) & 255];
+  regs.ip = hdr(&app, 20);
+  regs.es = psp;
   regs.bx = stacktop - stackbottom;
-  regs.cx = hdr(16);
+  regs.cx = hdr(&app, 16);
   regs.di = dgroup;
   run16();
   return 0;

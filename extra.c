@@ -10,10 +10,6 @@ typedef struct {
 static Prop props[256];
 static uint16_t clips[16][2], cliptext;
 static bool ownclip;
-static SDL_AudioStream *playing;
-static uint8_t *wave;
-static uint32_t wavesize;
-static bool looping;
 
 static uint32_t base(const char *name, uint8_t *a) {
   const Api *tables[] = {gdi_api, user_api, kernel_api};
@@ -382,7 +378,7 @@ static uint32_t GetKeyboardState(uint8_t *a) {
 static uint32_t GetClassInfo(uint8_t *a) {
   uint8_t *out = P(0);
   controls_init();
-  Class *c = D(4) >> 16 ? find_class(P(4)) : NULL;
+  Class *c = class_at(D(4));
   if (!c || !out)
     return 0;
   memset(out, 0, 26);
@@ -538,65 +534,6 @@ static uint32_t VkKeyScan(uint8_t *a) {
 
 static uint32_t LockGlobal(uint8_t *a) { return base("GlobalLock", a); }
 
-static void SDLCALL more_sound(void *data, SDL_AudioStream *s, int need,
-                               int total) {
-  (void)data, (void)total;
-  while (looping && wave && need > 0) {
-    SDL_PutAudioStreamData(s, wave, wavesize);
-    need -= wavesize;
-  }
-}
-
-static void stop_sound(void) {
-  looping = false;
-  SDL_DestroyAudioStream(playing);
-  SDL_free(wave);
-  playing = NULL, wave = NULL;
-}
-
-static uint32_t play(uint32_t name, uint32_t flags) {
-  SDL_AudioSpec spec;
-  SDL_IOStream *io = NULL;
-  char path[1100];
-  if (playing && flags & 16 && SDL_GetAudioStreamQueued(playing) > 0)
-    return 0;
-  stop_sound();
-  if (!name)
-    return 1;
-  if ((flags & 0x40004) == 0x40004) {
-    uint32_t kind = push_text("WAVE", 0), size;
-    uint8_t *p = find_resource(kind, name, &size);
-    pop_text(5);
-    io = p ? SDL_IOFromConstMem(p, size) : NULL;
-  } else if (flags & 4) {
-    uint8_t *p = far(name);
-    uint32_t room = segment_size(name >> 16) - (name & 0xffff);
-    io = p && room > 12 ? SDL_IOFromConstMem(p, SDL_min(get32(p + 4) + 8, room))
-                        : NULL;
-  } else if (dos_path(far(name), path)) {
-    io = SDL_IOFromFile(path, "rb");
-  }
-  if (!io || !SDL_LoadWAV_IO(io, true, &spec, &wave, &wavesize) || !wavesize)
-    return 0;
-  if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
-    return 0;
-  looping = (flags & 9) == 9;
-  playing = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
-                                      more_sound, NULL);
-  if (!playing)
-    return 0;
-  SDL_PutAudioStreamData(playing, wave, wavesize);
-  SDL_FlushAudioStream(playing);
-  SDL_ResumeAudioStreamDevice(playing);
-  for (int i = 0;
-       !(flags & 1) && i < 1000 && SDL_GetAudioStreamQueued(playing) > 0; i++)
-    SDL_Delay(10);
-  return 1;
-}
-
-static uint32_t sndPlaySound(uint8_t *a) { return play(D(2), W(0)); }
-static uint32_t PlaySound(uint8_t *a) { return play(D(6), D(0)); }
-
 static uint16_t active_child(uint16_t client) {
   uint16_t best = 0;
   for (int i = 1; i < MAXWIN; i++)
@@ -679,7 +616,7 @@ static uint32_t mdi_proc(uint8_t *a) {
     uint8_t *m = far(lp);
     if (!m)
       return 0;
-    Class *c = get32(m) >> 16 ? find_class(far(get32(m))) : NULL;
+    Class *c = class_at(get32(m));
     Rect16 all = inside(h);
     int x = (int16_t)get16(m + 10), y = (int16_t)get16(m + 12),
         cx = (int16_t)get16(m + 14), cy = (int16_t)get16(m + 16),
@@ -703,7 +640,7 @@ static uint32_t mdi_proc(uint8_t *a) {
                screen_w < 400;
     uint16_t made = create(c, get32(m + 4) ? far(get32(m + 4)) : "", style,
                            (Rect16){x, y, x + cx, y + cy}, h,
-                           w->state + w->count - 1, args);
+                           w->state + w->count - 1, get16(m + 8), args);
     if (made && big)
       zoom(made, true);
     if (made)
@@ -782,6 +719,30 @@ static uint32_t DefMDIChildProc(uint8_t *a) {
 
 static uint32_t Nothing(uint8_t *a) {
   (void)a;
+  return 0;
+}
+
+static uint32_t no_joystick(uint8_t *a) {
+  (void)a;
+  return 167;
+}
+
+static uint32_t timeGetTime(uint8_t *a) {
+  (void)a;
+  return SDL_GetTicks();
+}
+
+static uint32_t timeGetSystemTime(uint8_t *a) {
+  uint8_t *p = P(2);
+  if (p && W(0) >= 6)
+    put16(p, 1), put32(p + 2, SDL_GetTicks());
+  return 0;
+}
+
+static uint32_t timeGetDevCaps(uint8_t *a) {
+  uint8_t *p = P(2);
+  if (p && W(0) >= 4)
+    put16(p, 1), put16(p + 2, 65535);
   return 0;
 }
 
@@ -873,8 +834,16 @@ const Api extra_api[] = {
     {"KEYBOARD", 129, "VkKeyScan", 2, VkKeyScan},
     {"KEYBOARD", 131, "MapVirtualKey", 4, MapVirtualKey},
     {"KEYBOARD", 132, "GetKBCodePage", 0, GetKBCodePage},
-    {"MMSYSTEM", 2, "sndPlaySound", 6, sndPlaySound},
-    {"MMSYSTEM", 3, "PlaySound", 10, PlaySound},
+    {"MMSYSTEM", 101, "joyGetNumDevs", 0, Nothing},
+    {"MMSYSTEM", 102, "joyGetDevCaps", 8, no_joystick},
+    {"MMSYSTEM", 103, "joyGetPos", 6, no_joystick},
+    {"MMSYSTEM", 104, "joyGetThreshold", 6, no_joystick},
+    {"MMSYSTEM", 106, "joySetCapture", 8, no_joystick},
+    {"MMSYSTEM", 601, "timeGetSystemTime", 6, timeGetSystemTime},
+    {"MMSYSTEM", 604, "timeGetDevCaps", 6, timeGetDevCaps},
+    {"MMSYSTEM", 605, "timeBeginPeriod", 2, Nothing},
+    {"MMSYSTEM", 606, "timeEndPeriod", 2, Nothing},
+    {"MMSYSTEM", 607, "timeGetTime", 0, timeGetTime},
     {"CONTROL", 9, "mdi_proc", 10, mdi_proc},
     {0},
 };

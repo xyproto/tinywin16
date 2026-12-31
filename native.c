@@ -29,8 +29,7 @@ static void set_ldt(int i, uint8_t *base, uint32_t size, bool code) {
 }
 
 uint8_t *cpu_map(int i, uint32_t size, bool code) {
-  uint8_t *p = mmap(NULL, size ? size : 1,
-                    PROT_READ | PROT_WRITE | (code ? PROT_EXEC : 0),
+  uint8_t *p = mmap(NULL, size ? size : 1, PROT_READ | PROT_WRITE | PROT_EXEC,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED)
     return NULL;
@@ -74,14 +73,25 @@ static void fault(int sig, siginfo_t *info, void *context) {
   (void)info;
   if ((cs & 4) && segment_size(cs)) {
     uint8_t *p = linear(cs) + (g[REG_EIP] & 0xffff);
-    if (sig == SIGSEGV && p[0] == 0xcd && p[1] == 0x21) {
+    if (sig == SIGSEGV && (p[0] == 0xfa || p[0] == 0xfb)) {
+      g[REG_EIP]++;
+      return;
+    }
+    if (sig == SIGSEGV && p[0] == 0xcd) {
       Dos r = {g[REG_EAX], g[REG_EBX], g[REG_ECX], g[REG_EDX], g[REG_ESI],
                g[REG_EDI], g[REG_DS],  g[REG_ES],  false};
-      interrupt21(&r);
-      g[REG_EAX] = r.ax, g[REG_EBX] = r.bx, g[REG_ECX] = r.cx,
-      g[REG_EDX] = r.dx, g[REG_ES] = r.es;
-      g[REG_EFL] = (g[REG_EFL] & ~1) | r.carry;
-      g[REG_EIP] += 2;
+      if (interrupt(p[1], &r)) {
+        g[REG_EAX] = r.ax, g[REG_EBX] = r.bx, g[REG_ECX] = r.cx,
+        g[REG_EDX] = r.dx, g[REG_ES] = r.es;
+        g[REG_EFL] = (g[REG_EFL] & ~1) | r.carry;
+        g[REG_EIP] += 2;
+        return;
+      }
+    }
+    if (sig == SIGSEGV && ((p[0] & 0xfc) == 0xe4 || (p[0] & 0xfc) == 0xec)) {
+      if (!(p[0] & 2))
+        g[REG_EAX] |= p[0] & 1 ? 0xffff : 0xff;
+      g[REG_EIP] += p[0] & 8 ? 1 : 2;
       return;
     }
     fprintf(stderr,

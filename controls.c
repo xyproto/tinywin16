@@ -436,8 +436,9 @@ static uint32_t static_proc(uint8_t *a) {
     if (kind >= 7 && kind <= 9)
       w->state |= 0x10000;
     if (kind == 3 && *w->text) {
-      w->icon = gdi_icon(*w->text == '\1' ? (uint32_t)atoi(w->text + 1)
-                                          : push_text(w->text, 256));
+      w->icon =
+          gdi_icon(w->instance, *w->text == '\1' ? (uint32_t)atoi(w->text + 1)
+                                                 : push_text(w->text, 256));
       if (*w->text != '\1')
         pop_text(256);
       w->r.right = w->r.left + 32, w->r.bottom = w->r.top + 32;
@@ -1238,7 +1239,7 @@ static bool popup_open(uint16_t owner, uint16_t menu, int x, int y, int index) {
   depth++;
   levels[depth - 1].win =
       create(popup_class, "", WS_POPUP | WS_BORDER | WS_VISIBLE,
-             (Rect16){x, y, x + wide, y + tall}, owner, 0, NULL);
+             (Rect16){x, y, x + wide, y + tall}, owner, 0, 0, NULL);
   if (!levels[depth - 1].win)
     depth--;
   return true;
@@ -1631,7 +1632,7 @@ static uint32_t combo_proc(uint8_t *a) {
     if ((w->style & 3) != 3) {
       Rect16 in = inside(h);
       create(find_class("EDIT"), "", WS_CHILD | WS_VISIBLE | 0x80,
-             (Rect16){1, 1, in.right - 12, in.bottom - 1}, h, 1001, NULL);
+             (Rect16){1, 1, in.right - 12, in.bottom - 1}, h, 1001, 0, NULL);
     }
     return 0;
   case WM_PAINT:
@@ -2083,9 +2084,9 @@ static uint16_t menu_from(const uint8_t *p, uint32_t size) {
   return h;
 }
 
-uint16_t load_menu(uint32_t name) {
+uint16_t load_menu(uint16_t instance, uint32_t name) {
   uint32_t size;
-  uint8_t *p = find_resource(4, name, &size);
+  uint8_t *p = find_resource(instance, 4, name, &size);
   return p ? menu_from(p, size) : 0;
 }
 
@@ -2153,7 +2154,7 @@ static bool menu_add(uint16_t h, uint16_t before, int flags, uint16_t id,
   return ok;
 }
 
-static uint32_t LoadMenu(uint8_t *a) { return load_menu(D(0)); }
+static uint32_t LoadMenu(uint8_t *a) { return load_menu(W(4), D(0)); }
 static uint32_t LoadMenuIndirect(uint8_t *a) {
   return menu_from(P(0), segment_size(W(2)) - W(0));
 }
@@ -2337,7 +2338,7 @@ static uint32_t TrackPopupMenu(uint8_t *a) {
 
 static uint32_t LoadAccelerators(uint8_t *a) {
   uint32_t size;
-  uint8_t *p = find_resource(9, D(0), &size);
+  uint8_t *p = find_resource(W(4), 9, D(0), &size);
   uint16_t sel = p ? new_segment(size + 1, false) : 0;
   if (sel)
     memcpy(linear(sel), p, size);
@@ -2388,7 +2389,7 @@ static const char *template_text(const uint8_t **p, char *number) {
 }
 
 static uint16_t new_dialog(const uint8_t *p, uint16_t owner, uint32_t proc,
-                           uint32_t param) {
+                           uint32_t param, uint16_t instance) {
   static const char *const kinds[] = {"BUTTON",  "EDIT",      "STATIC",
                                       "LISTBOX", "SCROLLBAR", "COMBOBOX"};
   char number[8];
@@ -2404,7 +2405,7 @@ static uint16_t new_dialog(const uint8_t *p, uint16_t owner, uint32_t proc,
     menu = atoi(s + 1);
   else if (*s)
     menu = push_text(s, 64);
-  uint16_t bar = menu ? load_menu(menu) : 0;
+  uint16_t bar = menu ? load_menu(instance, menu) : 0;
   if (menu >> 16)
     pop_text(64);
   Class *c = find_class(template_text(&p, number));
@@ -2427,8 +2428,9 @@ static uint16_t new_dialog(const uint8_t *p, uint16_t owner, uint32_t proc,
     y = SDL_clamp(y, 0, SDL_max(screen_h - cy, 0));
   }
   bool visible = style & WS_VISIBLE;
-  uint16_t h = create(c ? c : find_class("#32770"), title, style & ~WS_VISIBLE,
-                      (Rect16){x, y, x + cx, y + cy}, owner, bar, NULL);
+  uint16_t h =
+      create(c ? c : find_class("#32770"), title, style & ~WS_VISIBLE,
+             (Rect16){x, y, x + cx, y + cy}, owner, bar, instance, NULL);
   Window *w = window(h);
   if (!w)
     return 0;
@@ -2455,8 +2457,8 @@ static uint16_t new_dialog(const uint8_t *p, uint16_t owner, uint32_t proc,
               program, cls);
       continue;
     }
-    uint16_t made =
-        create(k, text, st, (Rect16){ix, iy, ix + iw, iy + ih}, h, id, NULL);
+    uint16_t made = create(k, text, st, (Rect16){ix, iy, ix + iw, iy + ih}, h,
+                           id, instance, NULL);
     if (made && k->proc == native_proc(P_BUTTON) && (st & 15) == 1)
       w->result = id;
   }
@@ -2495,45 +2497,45 @@ static uint32_t run_dialog(uint16_t h, uint16_t owner, uint16_t before) {
   return r & 0xffff;
 }
 
-static uint8_t *dialog_template(uint32_t name) {
+static uint8_t *dialog_template(uint16_t instance, uint32_t name) {
   uint32_t size;
-  return find_resource(5, name, &size);
+  return find_resource(instance, 5, name, &size);
 }
 
 static uint32_t modal(const uint8_t *p, uint16_t owner, uint32_t proc,
-                      uint32_t param) {
+                      uint32_t param, uint16_t instance) {
   uint16_t before = focus;
-  uint16_t h = p ? new_dialog(p, owner, proc, param) : 0;
+  uint16_t h = p ? new_dialog(p, owner, proc, param, instance) : 0;
   if (!h)
     return 0xffff;
   return run_dialog(h, owner, before);
 }
 
 static uint32_t DialogBox(uint8_t *a) {
-  return modal(dialog_template(D(6)), W(4), D(0), 0);
+  return modal(dialog_template(W(10), D(6)), W(4), D(0), 0, W(10));
 }
 static uint32_t DialogBoxParam(uint8_t *a) {
-  return modal(dialog_template(D(10)), W(8), D(4), D(0));
+  return modal(dialog_template(W(14), D(10)), W(8), D(4), D(0), W(14));
 }
 static uint32_t DialogBoxIndirect(uint8_t *a) {
-  return modal(linear(W(6)), W(4), D(0), 0);
+  return modal(linear(W(6)), W(4), D(0), 0, W(8));
 }
 static uint32_t DialogBoxIndirectParam(uint8_t *a) {
-  return modal(linear(W(10)), W(8), D(4), D(0));
+  return modal(linear(W(10)), W(8), D(4), D(0), W(12));
 }
 static uint32_t CreateDialog(uint8_t *a) {
-  uint8_t *p = dialog_template(D(6));
-  return p ? new_dialog(p, W(4), D(0), 0) : 0;
+  uint8_t *p = dialog_template(W(10), D(6));
+  return p ? new_dialog(p, W(4), D(0), 0, W(10)) : 0;
 }
 static uint32_t CreateDialogParam(uint8_t *a) {
-  uint8_t *p = dialog_template(D(10));
-  return p ? new_dialog(p, W(8), D(4), D(0)) : 0;
+  uint8_t *p = dialog_template(W(14), D(10));
+  return p ? new_dialog(p, W(8), D(4), D(0), W(14)) : 0;
 }
 static uint32_t CreateDialogIndirect(uint8_t *a) {
-  return new_dialog(P(6), W(4), D(0), 0);
+  return new_dialog(P(6), W(4), D(0), 0, W(10));
 }
 static uint32_t CreateDialogIndirectParam(uint8_t *a) {
-  return new_dialog(P(10), W(8), D(4), D(0));
+  return new_dialog(P(10), W(8), D(4), D(0), W(14));
 }
 static uint32_t DefDlgProc(uint8_t *a) {
   return dialog_default(W(8), W(6), W(4), D(0));
@@ -2692,7 +2694,7 @@ static uint16_t add_control(uint16_t dialog, const char *class,
                             const char *text, uint32_t style, int x, int y,
                             int cx, int cy, uint16_t id) {
   return create(find_class(class), text, style | WS_CHILD | WS_VISIBLE,
-                (Rect16){x, y, x + cx, y + cy}, dialog, id, NULL);
+                (Rect16){x, y, x + cx, y + cy}, dialog, id, 0, NULL);
 }
 
 static uint16_t own_dialog(uint16_t owner, const char *title, int cx, int cy,
@@ -2704,7 +2706,7 @@ static uint16_t own_dialog(uint16_t owner, const char *title, int cx, int cy,
   x = (screen_w - cx) / 2, y = (screen_h - cy) / 2;
   uint16_t h =
       create(find_class("#32770"), title, WS_POPUP | WS_CAPTION | WS_SYSMENU,
-             (Rect16){x, y, x + cx, y + cy}, owner, 0, NULL);
+             (Rect16){x, y, x + cx, y + cy}, owner, 0, 0, NULL);
   if (h)
     wins[h].dialog = true, wins[h].hook = hook;
   return h;
