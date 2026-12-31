@@ -12,34 +12,35 @@
 enum { MAXSEG = 1024, MAXTHUNK = 1024 };
 
 typedef struct {
-	uint32_t ax, bx, cx, dx, si, di, bp;
-	uint32_t ip;
-	uint16_t cs, pad;
-	uint32_t sp;
-	uint16_t ss, pad2;
-	uint16_t ds, pad3;
-	uint16_t es, pad4;
+  uint32_t ax, bx, cx, dx, si, di, bp;
+  uint32_t ip;
+  uint16_t cs, pad;
+  uint32_t sp;
+  uint16_t ss, pad2;
+  uint16_t ds, pad3;
+  uint16_t es, pad4;
 } Regs;
 
 typedef struct {
-	uint16_t ax, bx, cx, dx, si, di, ds, es;
-	bool carry;
+  uint16_t ax, bx, cx, dx, si, di, ds, es;
+  bool carry;
 } Dos;
 
 typedef struct {
-	const char *module;
-	int ordinal;
-	const char *name;
-	int args;
-	uint32_t (*fn)(uint8_t *a);
+  const char *module;
+  int ordinal;
+  const char *name;
+  int args;
+  uint32_t (*fn)(uint8_t *a);
 } Api;
 
 typedef struct {
-	int16_t left, top, right, bottom;
+  int16_t left, top, right, bottom;
 } Rect16;
 
 extern Regs regs;
-extern const Api gdi_api[], user_api[], kernel_api[], control_api[], extra_api[];
+extern const Api gdi_api[], user_api[], kernel_api[], control_api[],
+    extra_api[];
 extern uint16_t dgroup;
 extern const char *program;
 
@@ -63,8 +64,10 @@ void interrupt21(Dos *r);
 
 struct stat;
 bool dos_path(const char *name, char *out);
-bool find_file(int skip, const char *match, int attributes, char *name, struct stat *st);
-void fatal(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+bool find_file(int skip, const char *match, int attributes, char *name,
+               struct stat *st);
+void fatal(const char *fmt, ...)
+    __attribute__((noreturn, format(printf, 1, 2)));
 uint16_t new_segment(uint32_t size, bool code);
 void free_segment(uint16_t sel);
 uint32_t segment_size(uint16_t sel);
@@ -87,7 +90,8 @@ void gdi_draw_icon(uint16_t dc, int x, int y, uint16_t icon);
 void gdi_ink(uint16_t dc, uint32_t ink, uint32_t paper, bool opaque);
 int gdi_width(uint16_t font, const char *s, int n);
 int gdi_text(uint16_t dc, Rect16 *r, const char *s, int n, int flags);
-uint32_t blit(uint16_t hd, int x, int y, int w, int h, uint16_t hs, int sx, int sy, uint32_t rop);
+uint32_t blit(uint16_t hd, int x, int y, int w, int h, uint16_t hs, int sx,
+              int sy, uint32_t rop);
 uint32_t system_color(int i);
 void gdi_screen(int w, int h);
 void busy(void);
