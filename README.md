@@ -9,5 +9,5 @@ At a minimum, it should work with the [16-bit Windows version of SkiFree](https:
 
 Uses PipeWire for audio and FluidSynth for MIDI.
 
-* Version: 0.1.0
+* Version: 0.1.1
 * License: BSD-3

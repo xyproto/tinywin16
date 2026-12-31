@@ -25,6 +25,8 @@ tinywin16: $(OBJS)
 %.o: %.c win16.h window.h stubs.h burnfont.h
 	$(CC) -std=gnu11 $(CFLAGS) $(CODE) $(WARN) $(SDL_CFLAGS) -I$(TINY386) -c -o $@ $<
 
+main.o: version.h
+
 i386.o fpu.o: %.o: $(TINY386)/%.c
 	sed 's/^#define dolog.*/#define dolog(...)/' $< | $(CC) $(CFLAGS) -fno-strict-aliasing -fwrapv -w -DI386_ENABLE_FPU -I$(TINY386) -x c -c -o $@ -
 

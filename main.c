@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "stubs.h"
+#include "version.h"
 #include "win16.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -2018,8 +2019,13 @@ const Api kernel_api[] = {
 };
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--version")) {
+    puts("tinywin16 " VERSION);
+    return 0;
+  }
   if (argc < 2) {
-    fprintf(stderr, "usage: tinywin16 PROGRAM.EXE [ARGUMENT]...\n");
+    fprintf(stderr, "usage: tinywin16 PROGRAM.EXE [ARGUMENT]...\n       "
+                    "tinywin16 --version\n");
     return 2;
   }
   cpu_init();
